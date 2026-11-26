@@ -2,12 +2,16 @@ import os
 from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import chromadb
 import pymupdf
-from chromadb.api.types import PyEmbeddings
+from chromadb import EmbeddingFunction, Embeddings
+from chromadb.api.types import Embeddable, PyEmbeddings
 from chromadb.errors import NotFoundError
+from chromadb.utils.embedding_functions import (
+    register_embedding_function,  # pyright: ignore[reportUnknownVariableType]  # untyped in Chroma
+)
 from dotenv import load_dotenv
 from openai import OpenAI
 
@@ -27,6 +31,40 @@ CHUNK_WORDS = 180
 CHUNK_OVERLAP = 35
 EMBEDDING_BATCH_SIZE = 32
 TOP_K = 4
+
+
+class PrecomputedEmbeddingsOnly(EmbeddingFunction[Embeddable]):
+    """Embedding function that refuses to embed text.
+
+    The index only holds embeddings computed with EMBEDDING_MODEL by this module.
+    Without this guard, Chroma falls back to its own default model for text
+    queries (`query_texts`) and for documents added without vectors: it downloads
+    that model on first use and silently returns results from the wrong model.
+    Attached to the collection, this function makes such calls fail instead.
+    """
+
+    def __init__(self) -> None:
+        pass
+
+    def __call__(self, input: Embeddable) -> Embeddings:
+        raise RuntimeError(
+            "This collection only accepts precomputed OpenAI embeddings."
+        )
+
+    @staticmethod
+    def name() -> str:
+        return "precomputed_embeddings_only"
+
+    def get_config(self) -> dict[str, Any]:
+        return {}
+
+    @staticmethod
+    def build_from_config(config: dict[str, Any]) -> "PrecomputedEmbeddingsOnly":
+        return PrecomputedEmbeddingsOnly()
+
+
+# Lets Chroma rebuild the function from the name stored with the collection.
+register_embedding_function(PrecomputedEmbeddingsOnly)
 
 
 def get_openai_client() -> OpenAI:
@@ -108,6 +146,7 @@ def index_documents():
     collection = chroma_client.create_collection(
         name=COLLECTION_NAME,
         metadata={"embedding_model": EMBEDDING_MODEL},
+        embedding_function=PrecomputedEmbeddingsOnly(),
     )
 
     for start in range(0, len(records), EMBEDDING_BATCH_SIZE):
@@ -240,6 +279,9 @@ def get_indexed_collection() -> chromadb.Collection:
     chroma_client = get_chroma_client()
 
     try:
+        # No embedding_function argument: Chroma rebuilds the stored one, which the
+        # check below verifies. Passing ours would make Chroma raise a ValueError
+        # for indexes built before the guard, instead of our RuntimeError.
         collection = chroma_client.get_collection(COLLECTION_NAME)
     except NotFoundError as exc:
         raise RuntimeError("No index found. Run: hr-assistant index") from exc
@@ -250,6 +292,15 @@ def get_indexed_collection() -> chromadb.Collection:
     metadata = collection.metadata or {}
     if metadata.get("embedding_model") != EMBEDDING_MODEL:
         raise RuntimeError("The embedding model has changed. Run: hr-assistant index")
+
+    # Indexes built before the guard store Chroma's default embedding function.
+    # Chroma types the stored function as EmbeddingFunction[Unknown].
+    stored_function = collection.configuration.get("embedding_function")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    if not isinstance(stored_function, PrecomputedEmbeddingsOnly):
+        raise RuntimeError(
+            "The index allows text embedding with another model. "
+            "Run: hr-assistant index"
+        )
 
     return collection
 

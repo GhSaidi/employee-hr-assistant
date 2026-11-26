@@ -1,4 +1,6 @@
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import dotenv
@@ -160,6 +162,109 @@ def test_generate_answer_without_usage_returns_no_token_counts() -> None:
 
     assert answer.input_tokens is None
     assert answer.output_tokens is None
+
+
+def test_precomputed_embeddings_only_refuses_to_embed_text() -> None:
+    from employee_hr_assistant.rag import direct
+
+    with pytest.raises(RuntimeError, match="precomputed OpenAI embeddings"):
+        direct.PrecomputedEmbeddingsOnly()(["some text"])
+
+
+def test_precomputed_embeddings_only_is_registered_with_chroma() -> None:
+    from chromadb.utils.embedding_functions import (
+        known_embedding_functions,  # pyright: ignore[reportUnknownVariableType]  # Chroma types it with Unknown
+    )
+
+    from employee_hr_assistant.rag import direct
+
+    name = direct.PrecomputedEmbeddingsOnly.name()
+    assert known_embedding_functions[name] is direct.PrecomputedEmbeddingsOnly
+
+
+def use_temporary_index(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    from employee_hr_assistant.rag import direct
+
+    # Never the real data/chroma_db.
+    monkeypatch.setattr(direct, "DATABASE_DIR", path)
+
+
+def add_one_chunk(collection: Any) -> None:
+    collection.add(
+        ids=["0"],
+        documents=["First chunk."],
+        metadatas=[{"source": "handbook.pdf", "page": 1, "chunk": 1}],
+        embeddings=[[0.1, 0.2, 0.3]],
+    )
+
+
+def test_index_documents_attaches_the_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from employee_hr_assistant.rag import direct
+
+    use_temporary_index(monkeypatch, tmp_path)
+    records = [
+        ("First chunk.", {"source": "handbook.pdf", "page": 1, "chunk": 1}),
+        ("Second chunk.", {"source": "handbook.pdf", "page": 2, "chunk": 1}),
+    ]
+    monkeypatch.setattr(direct, "read_pdfs", Mock(return_value=iter(records)))
+    openai_client = Mock()
+    openai_client.embeddings.create.return_value = SimpleNamespace(
+        data=[
+            SimpleNamespace(embedding=[0.1, 0.2, 0.3]),
+            SimpleNamespace(embedding=[0.3, 0.2, 0.1]),
+        ]
+    )
+    monkeypatch.setattr(direct, "get_openai_client", Mock(return_value=openai_client))
+
+    direct.index_documents()
+
+    collection = direct.get_indexed_collection()
+    assert collection.count() == 2
+    # Chroma types the stored function as EmbeddingFunction[Unknown].
+    stored_function = collection.configuration.get("embedding_function")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+    assert isinstance(stored_function, direct.PrecomputedEmbeddingsOnly)
+
+
+def test_indexed_collection_refuses_text_queries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from employee_hr_assistant.rag import direct
+
+    use_temporary_index(monkeypatch, tmp_path)
+    add_one_chunk(
+        direct.get_chroma_client().create_collection(
+            direct.COLLECTION_NAME,
+            metadata={"embedding_model": direct.EMBEDDING_MODEL},
+            embedding_function=direct.PrecomputedEmbeddingsOnly(),
+        )
+    )
+
+    collection = direct.get_indexed_collection()
+
+    with pytest.raises(RuntimeError, match="precomputed OpenAI embeddings"):
+        collection.query(query_texts=["How many vacation days?"], n_results=1)
+    results = collection.query(query_embeddings=[[0.1, 0.2, 0.3]], n_results=1)
+    assert results["ids"] == [["0"]]
+
+
+def test_get_indexed_collection_rejects_index_without_the_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from employee_hr_assistant.rag import direct
+
+    use_temporary_index(monkeypatch, tmp_path)
+    # Built like before the guard: Chroma's default embedding function.
+    add_one_chunk(
+        direct.get_chroma_client().create_collection(
+            direct.COLLECTION_NAME,
+            metadata={"embedding_model": direct.EMBEDDING_MODEL},
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="Run: hr-assistant index"):
+        direct.get_indexed_collection()
 
 
 def test_answer_question_returns_answer_and_source_metadata() -> None:
