@@ -201,6 +201,16 @@ class GeneratedAnswer:
     output_tokens: int | None
 
 
+def _check_k(k: int) -> None:
+    if k < 1:
+        raise ValueError("k must be at least 1.")
+
+
+def embed_question(question: str, openai_client: OpenAI) -> list[float]:
+    """Embed the question with EMBEDDING_MODEL (one OpenAI request)."""
+    return create_embeddings(openai_client, [question])[0]
+
+
 def retrieve(
     question: str,
     collection: chromadb.Collection,
@@ -208,10 +218,20 @@ def retrieve(
     k: int = TOP_K,
 ) -> list[RetrievedPassage]:
     """Return the k chunks closest to the question, best match first."""
-    if k < 1:
-        raise ValueError("k must be at least 1.")
+    _check_k(k)  # before the paid embedding request
+    return search(embed_question(question, openai_client), collection, k)
 
-    question_embedding = create_embeddings(openai_client, [question])[0]
+
+def search(
+    question_embedding: list[float],
+    collection: chromadb.Collection,
+    k: int = TOP_K,
+) -> list[RetrievedPassage]:
+    """Return the k chunks closest to an embedded question, best match first.
+
+    Local only, so one embedding can serve several searches (e.g. different k).
+    """
+    _check_k(k)
 
     results = collection.query(
         query_embeddings=[question_embedding],

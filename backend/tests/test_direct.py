@@ -96,6 +96,44 @@ def test_retrieve_rejects_k_below_one_without_calling_openai() -> None:
     openai_client.embeddings.create.assert_not_called()
 
 
+def test_embed_question_makes_one_embedding_request() -> None:
+    from employee_hr_assistant.rag import direct
+
+    openai_client = make_openai_client()
+
+    embedding = direct.embed_question("How many vacation days?", openai_client)
+
+    assert embedding == [0.1, 0.2, 0.3]
+    openai_client.embeddings.create.assert_called_once_with(
+        model=direct.EMBEDDING_MODEL,
+        input=["How many vacation days?"],
+    )
+
+
+def test_search_reuses_one_embedding_for_different_k() -> None:
+    from employee_hr_assistant.rag import direct
+
+    collection = make_collection()
+
+    direct.search([0.1, 0.2, 0.3], collection, k=direct.TOP_K)
+    direct.search([0.1, 0.2, 0.3], collection, k=10)
+
+    calls = collection.query.call_args_list
+    assert [call.kwargs["n_results"] for call in calls] == [direct.TOP_K, 10]
+    assert all(call.kwargs["query_embeddings"] == [[0.1, 0.2, 0.3]] for call in calls)
+
+
+def test_search_rejects_k_below_one() -> None:
+    from employee_hr_assistant.rag import direct
+
+    collection = make_collection()
+
+    with pytest.raises(ValueError):
+        direct.search([0.1, 0.2, 0.3], collection, k=0)
+
+    collection.query.assert_not_called()
+
+
 def test_retrieve_fails_when_query_returns_no_distances() -> None:
     from employee_hr_assistant.rag import direct
 
