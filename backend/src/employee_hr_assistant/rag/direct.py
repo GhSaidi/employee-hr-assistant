@@ -15,6 +15,8 @@ from chromadb.utils.embedding_functions import (
 from dotenv import load_dotenv
 from openai import OpenAI
 
+from .citations import renumber_citations
+
 PROJECT_ROOT = Path.cwd()
 
 load_dotenv(PROJECT_ROOT / "backend" / ".env")
@@ -319,9 +321,11 @@ def chat():
         if not question:
             continue
 
-        answer, sources = answer_question(question, collection, openai_client)
+        answer, retrieved = answer_question(question, collection, openai_client)
+        answer, sources = renumber_citations(answer, retrieved)
 
         print(f"\nAnswer:\n{answer}\n")
-        print("Retrieved sources:")
+        if sources:
+            print("Sources:")
         for number, metadata in enumerate(sources, start=1):
             print(f"[{number}] {metadata['source']}, page {metadata['page']}")
