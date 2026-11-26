@@ -73,6 +73,12 @@ CI (`.github/workflows/ci.yaml`) runs on pushes to `main` and `feature/ci` (the 
 
 Tests must never hit OpenAI, AWS, the real index, or the local `.env`. `test_api.py`'s `client` fixture patches `dotenv.load_dotenv` **before** importing the app module. It clears `AWS_EXECUTION_ENV`, `CHROMA_S3_BUCKET`, `CHROMA_S3_KEY` and `OPENAI_API_KEY`, sets `USAGE_LIMIT_MODE=off`, and replaces `download_index`, `get_indexed_collection`, `get_openai_client`, and `answer_question` with mocks that raise if called. Individual tests then override the specific mock they need. DynamoDB tests use a `Mock` client and a `ClientError` subclass in place of `TransactionCanceledException`. Add or update tests for changed behavior. Tests run under strict Pyright like `src`: silence a check only with a rule-specific `# pyright: ignore[ruleName]` plus a short reason comment, as `test_dynamodb_rate_limits.py` does for botocore's private stub types.
 
+## Commit messages
+
+- Title: Conventional Commits type plus a capitalized imperative summary, e.g. `fix: Bind the Next.js dev server to localhost`.
+- Body: start with a prose paragraph explaining why (the problem or motivation). Then describe one or two changes in prose, or three or more separate changes as a dashed list (`- `).
+- Wrap the body at about 72 characters. No trailers.
+
 ## Claude Code guardrails
 
 `.claude/` holds this project's guardrails. Only a human edits `.claude/settings*.json` and `.claude/hooks/`; Claude proposes changes as exact text.
