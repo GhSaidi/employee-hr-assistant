@@ -8,7 +8,7 @@ PDF-based HR policy assistant using RAG. Python backend (CLI + FastAPI) in `back
 
 ## Commands
 
-All Python commands run from the **repository root**. `pyproject.toml` and `uv.lock` live at the root even though the code lives in `backend/src`. The local venv is `backend/venv`, not `.venv`, so set `UV_PROJECT_ENVIRONMENT`:
+All Python commands run from the **repository root**. `pyproject.toml` and `uv.lock` live at the root even though the code lives in `backend/src`. The local venv is `backend/venv`, not `.venv`: with `.venv`, the editable install's `.pth` file got macOS's hidden flag and Python skips hidden `.pth` files, so the package wasn't importable. Never create a `.venv`, in any Python project in this repo. Set `UV_PROJECT_ENVIRONMENT`:
 
 ```bash
 export UV_PROJECT_ENVIRONMENT=backend/venv
@@ -62,6 +62,10 @@ CI (`.github/workflows/ci.yaml`) runs on pushes to `main` and `feature/ci` (the 
 **Client IP trust chain:** in ECS, the frontend proxy requires `CLIENT_IP_SOURCE=alb`, takes the **last** `X-Forwarded-For` entry (the one the ALB appended), and sends it as `X-Client-IP`. The backend trusts `X-Client-IP` only in ECS and normalizes IPv4-mapped IPv6. Locally, both sides use `127.0.0.1`. Keep the two sides consistent when changing either.
 
 **Error contract:** the backend maps failures to specific statuses: 422 validation, 400 unverifiable client IP (ECS only), 429 + `Retry-After` for quota, 503 busy/unavailable/limiter down (limiter down also sends `Retry-After: 5`), 502 OpenAI error. The proxy passes status, JSON body and `Retry-After` through and adds `Cache-Control: no-store`. The proxy also returns its own errors before or instead of calling the backend: 400 invalid JSON body or unusable `X-Forwarded-For`, 500 missing `BACKEND_URL` or invalid `CLIENT_IP_SOURCE`, 503 in ECS without `CLIENT_IP_SOURCE=alb`, 502 backend unreachable. Errors use the `{"detail": ...}` shape on both sides; `Chat.tsx` displays `detail` when it is a string and a generic message otherwise (FastAPI's 422 `detail` is a list).
+
+## Engineering principles
+
+- Make correctness hold by design, not by a one-time check. Derive dependent values from their source (e.g. `direct.TOP_K`, never a copied `4`), keep parameters that can change independently uncoupled, and don't trade robustness for a negligible saving.
 
 ## Testing conventions
 
