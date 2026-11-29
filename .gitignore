@@ -12,6 +12,10 @@ chroma_db/
 chroma-index-*.tar.gz
 notes/
 
+# Local MLflow store of the offline evals
+evals/mlflow.db
+evals/mlartifacts/
+
 # Build artifacts
 dist/
 build/

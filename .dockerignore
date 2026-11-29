@@ -35,6 +35,9 @@ frontend/*.pem
 data/
 notes/
 
+# Offline evals (not part of any image)
+evals/
+
 # Editor and macOS files
 **/.vscode/
 **/.DS_Store

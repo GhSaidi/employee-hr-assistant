@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "employee-hr-assistant-evals"
+version = "0.1.0"
+description = "Offline RAG evaluation for the employee HR assistant (Ragas + MLflow)"
+requires-python = ">=3.12.16,<3.13"
+license = "MIT"
+dependencies = [
+    "employee-hr-assistant",   # the app under test, installed from the repository root
+    "ragas==0.4.3",            # exact pin: metric prompts change between releases, so scores are comparable only within one version
+    "mlflow>=3.18.0,<4",       # full package (includes the local UI), not mlflow-skinny
+    "langchain-openai",        # imported directly: Ragas 0.4.3's test-set generator still takes LangChain models
+    "openai",                  # judge client; version shared with the app inside this environment
+    "pydantic>=2.14.2,<3",
+]
+
+[dependency-groups]
+test = ["pytest>=9.2.0"]
+quality = ["pyright>=1.1.414", "ruff>=0.17.5"]
+
+[tool.uv.sources]
+employee-hr-assistant = { path = "..", editable = true }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+extend = "../pyproject.toml"   # same lint rules as the backend
+src = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]   # makes evals/ the pytest root, separate from the backend's settings
+
+[tool.pyright]
+include = ["src", "tests"]
+extraPaths = ["src", "../backend/src"]   # read both packages from source, not as untyped installed libraries
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
