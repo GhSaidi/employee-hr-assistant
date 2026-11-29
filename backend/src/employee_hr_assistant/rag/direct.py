@@ -179,6 +179,7 @@ ANSWER_INSTRUCTIONS = (
     "find the answer in the retrieved passages. "
     "Keep the answer concise, preferably under 200 words. "
     "Cite supporting passages using [1], [2], etc. "
+    "Use square brackets only for citations; write other numbers without brackets. "
     "Do not invent citations."
 )
 
