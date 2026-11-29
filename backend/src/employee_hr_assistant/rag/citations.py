@@ -11,7 +11,9 @@ from collections.abc import Sequence
 import chromadb
 
 # A citation group such as "[2]", "[2, 4]" or "[ 2 ]", with the whitespace before it.
-_CITATION_GROUP = re.compile(r"(\s*)\[\s*(\d+(?:\s*,\s*\d+)*)\s*\]")
+# Group 1: that whitespace; group 2: the numbers. Public so evaluations recognize
+# citations exactly as the display does.
+CITATION_PATTERN = re.compile(r"(\s*)\[\s*(\d+(?:\s*,\s*\d+)*)\s*\]")
 # The same rendered group repeated right after itself, e.g. "[1][1]" or "[1] [1]".
 _REPEATED_GROUP = re.compile(r"(\[\d+(?:, \d+)*\])(?:\s*\1)+")
 
@@ -49,7 +51,7 @@ def renumber_citations(
             return leading_space if followed_by_citation else ""
         return f"{leading_space}[{', '.join(str(number) for number in numbers)}]"
 
-    text = _CITATION_GROUP.sub(replace, answer)
+    text = CITATION_PATTERN.sub(replace, answer)
     text = _REPEATED_GROUP.sub(r"\1", text)
     cited_sources = [sources[passage_number - 1] for passage_number in display_numbers]
     return text, cited_sources
