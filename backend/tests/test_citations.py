@@ -63,3 +63,20 @@ def test_no_retrieved_passages_removes_all_citations() -> None:
 
     assert text == "Something."
     assert sources == []
+
+
+def test_recognizes_spaces_inside_brackets() -> None:
+    text, sources = renumber_citations(
+        "Paid leave [ 2 ] and holidays [ 4 , 2 ].", SOURCES
+    )
+
+    assert text == "Paid leave [1] and holidays [2, 1]."
+    assert sources == [LEAVE, HOLIDAYS]
+
+
+def test_leaves_citation_ranges_unchanged() -> None:
+    # Known limitation: ranges aren't recognized, so they get no sources.
+    text, sources = renumber_citations("Several pages [1-3].", SOURCES)
+
+    assert text == "Several pages [1-3]."
+    assert sources == []

@@ -10,8 +10,8 @@ from collections.abc import Sequence
 
 import chromadb
 
-# A citation group such as "[2]" or "[2, 4]", with the whitespace before it.
-_CITATION_GROUP = re.compile(r"(\s*)\[(\d+(?:\s*,\s*\d+)*)\]")
+# A citation group such as "[2]", "[2, 4]" or "[ 2 ]", with the whitespace before it.
+_CITATION_GROUP = re.compile(r"(\s*)\[\s*(\d+(?:\s*,\s*\d+)*)\s*\]")
 # The same rendered group repeated right after itself, e.g. "[1][1]" or "[1] [1]".
 _REPEATED_GROUP = re.compile(r"(\[\d+(?:, \d+)*\])(?:\s*\1)+")
 
@@ -26,8 +26,9 @@ def renumber_citations(
     to passages that don't exist (e.g. [7] with 4 passages) are removed. An
     answer without valid citations gets no sources.
 
-    Known limitation: every bracketed number counts as a citation, so a number
+    Known limitations: every bracketed number counts as a citation, so a number
     that isn't one (e.g. a year written "[2024]") is removed or renumbered too.
+    Ranges such as "[1-3]" are not recognized and stay unchanged.
     """
     display_numbers: dict[int, int] = {}  # passage number -> display number
 
