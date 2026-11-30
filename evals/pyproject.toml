@@ -15,6 +15,7 @@ dependencies = [
     "langchain-openai",        # imported directly: Ragas 0.4.3's test-set generator still takes LangChain models
     "openai",                  # judge client; version shared with the app inside this environment
     "pydantic>=2.14.2,<3",
+    "langchain-community<0.4.2",   # Ragas 0.4.3 imports chat_models.vertexai, removed in 0.4.2; Ragas sets no bound itself
 ]
 
 [dependency-groups]
