@@ -1,0 +1,217 @@
+"""Token usage, cost and a budget guard for every OpenAI request.
+
+The tracker plugs into the HTTP clients the OpenAI SDK uses, so it sees every
+request, whether it comes from our code, Ragas or LangChain:
+- before a request: stop if its model has no price or the budget is already spent
+  (fail closed);
+- after a successful response: read its token usage and add up the cost.
+
+The budget is a per-run limit chosen when a pilot command starts. Requests that
+are already on their way when it is reached still finish and are billed, so a run
+can overshoot by at most (requests in flight) x (cost of one call). One judge call
+costs at most about $0.045 (4,096 output tokens at $10 per 1M plus its input), so
+with RAGAS_MAX_WORKERS = 4 parallel requests the overshoot stays under about $0.18.
+"""
+
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any, cast
+
+# openai 3.x is built on httpx2 (not httpx): its retries and error handling catch
+# httpx2's exception types, so the clients we hand it must be httpx2 clients.
+import httpx2 as httpx
+from openai import OpenAIError
+
+from .settings import Price
+
+
+class BudgetExceededError(OpenAIError):
+    """Raised before a request once the run's budget is spent (or its model is unpriced).
+
+    An OpenAIError, because it is raised inside the OpenAI SDK's request handling:
+    the SDK re-raises its own errors as they are, but retries any other error and
+    then reports it as a generic "Connection error".
+    """
+
+
+def find_cause[E: BaseException](error: BaseException, kind: type[E]) -> E | None:
+    """Find an error of `kind` in `error` or the chain of errors that caused it.
+
+    Libraries re-raise errors inside their own types: through instructor (the
+    judge), a budget refusal arrives as InstructorRetryException, with our
+    BudgetExceededError as its cause (checked 2026-12-05). Checking the type alone
+    would miss it.
+    """
+    seen: set[int] = set()  # guards against a chain that loops back on itself
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        if isinstance(current, kind):
+            return current
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
+
+
+@dataclass(frozen=True)
+class Usage:
+    input_tokens: int = 0  # including cached input tokens
+    cached_input_tokens: int = 0
+    output_tokens: int = 0  # including hidden reasoning tokens
+
+    def __add__(self, other: "Usage") -> "Usage":
+        return Usage(
+            self.input_tokens + other.input_tokens,
+            self.cached_input_tokens + other.cached_input_tokens,
+            self.output_tokens + other.output_tokens,
+        )
+
+
+def parse_usage(body: Mapping[str, Any]) -> Usage:
+    """Read token usage from a Chat Completions, Responses or Embeddings body."""
+    usage: Mapping[str, Any] = body.get("usage") or {}
+    details: Mapping[str, Any] = (
+        usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+    )
+    return Usage(
+        input_tokens=int(usage.get("prompt_tokens", usage.get("input_tokens", 0))),
+        cached_input_tokens=int(details.get("cached_tokens", 0)),
+        output_tokens=int(
+            usage.get("completion_tokens", usage.get("output_tokens", 0))
+        ),
+    )
+
+
+def cost_usd(usage: Usage, price: Price) -> Decimal:
+    """Exact cost (Decimal arithmetic: no binary rounding noise, see settings.Price)."""
+    uncached = usage.input_tokens - usage.cached_input_tokens
+    return (
+        uncached * price.input
+        + usage.cached_input_tokens * price.cached_input
+        + usage.output_tokens * price.output
+    ) / 1_000_000
+
+
+class UsageTracker:
+    def __init__(self, prices: Mapping[str, Price], budget_usd: Decimal) -> None:
+        self.prices = prices
+        self.budget_usd = budget_usd
+        self.usage_by_model: dict[str, Usage] = {}
+        self.requests = 0
+
+    def cost_of(self, model: str) -> Decimal:
+        return cost_usd(self.usage_by_model.get(model, Usage()), self.prices[model])
+
+    @property
+    def spent_usd(self) -> Decimal:
+        return sum((self.cost_of(model) for model in self.usage_by_model), Decimal(0))
+
+    def check_budget(self) -> None:
+        if self.spent_usd >= self.budget_usd:
+            raise BudgetExceededError(
+                f"Budget of ${self.budget_usd:f} reached "
+                f"(spent ${self.spent_usd:f}); request not sent."
+            )
+
+    def check_price(self, model: str) -> None:
+        if model not in self.prices:
+            # Fail closed: an unpriced model would make the budget meaningless.
+            raise BudgetExceededError(f"No price configured for model {model!r}.")
+
+    def check_request(self, model: str) -> None:
+        """Run before sending: refuse unpriced models, then check the budget."""
+        self.check_price(model)
+        self.check_budget()
+
+    def record(self, model: str, body: Mapping[str, Any]) -> None:
+        self.check_price(model)
+        usage = parse_usage(body)
+        self.usage_by_model[model] = self.usage_by_model.get(model, Usage()) + usage
+        self.requests += 1
+
+    def summary(self) -> dict[str, float]:
+        """Flat numbers for MLflow: tokens and cost per model, plus totals.
+
+        MLflow stores metrics as floats, so the exact costs become floats only here;
+        the token counts (integers) stay exact.
+        """
+        result: dict[str, float] = {
+            "requests": self.requests,
+            "cost_usd_total": float(self.spent_usd),
+        }
+        for model, usage in self.usage_by_model.items():
+            result[f"{model}.input_tokens"] = usage.input_tokens
+            result[f"{model}.cached_input_tokens"] = usage.cached_input_tokens
+            result[f"{model}.output_tokens"] = usage.output_tokens
+            result[f"{model}.cost_usd"] = float(self.cost_of(model))
+        return result
+
+    def report_lines(self) -> list[str]:
+        """Exact costs for the terminal: every digit, no rounding, no float noise."""
+        lines = [
+            f"{model}: {usage.input_tokens} input tokens "
+            f"({usage.cached_input_tokens} cached), {usage.output_tokens} output "
+            f"tokens, ${self.cost_of(model):f}"
+            for model, usage in self.usage_by_model.items()
+        ]
+        lines.append(f"requests: {self.requests}, total cost: ${self.spent_usd:f}")
+        return lines
+
+    # HTTP hooks. The model comes from the request body, which every OpenAI call has.
+
+    @staticmethod
+    def _model_of(request: httpx.Request) -> str:
+        """The request's model, or "" if the body has none (then it is refused)."""
+        try:
+            body: object = json.loads(request.content)
+        except (httpx.RequestNotRead, ValueError):  # streamed or non-JSON body
+            return ""
+        if not isinstance(body, dict):
+            return ""
+        model = cast(dict[str, object], body).get("model")  # JSON object
+        return model if isinstance(model, str) else ""
+
+    def _on_request(self, request: httpx.Request) -> None:
+        self.check_request(self._model_of(request))
+
+    def _record_response(self, response: httpx.Response) -> None:
+        if response.is_success:
+            self.record(self._model_of(response.request), response.json())
+
+    def _on_response(self, response: httpx.Response) -> None:
+        response.read()
+        self._record_response(response)
+
+    async def _on_request_async(self, request: httpx.Request) -> None:
+        self.check_request(self._model_of(request))
+
+    async def _on_response_async(self, response: httpx.Response) -> None:
+        await response.aread()
+        self._record_response(response)
+
+    # `transport` replaces the network layer; tests use it to fake OpenAI offline.
+
+    def http_client(
+        self, timeout: float, transport: httpx.BaseTransport | None = None
+    ) -> httpx.Client:
+        return httpx.Client(
+            timeout=timeout,
+            transport=transport,
+            event_hooks={
+                "request": [self._on_request],
+                "response": [self._on_response],
+            },
+        )
+
+    def async_http_client(
+        self, timeout: float, transport: httpx.AsyncBaseTransport | None = None
+    ) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            timeout=timeout,
+            transport=transport,
+            event_hooks={
+                "request": [self._on_request_async],
+                "response": [self._on_response_async],
+            },
+        )

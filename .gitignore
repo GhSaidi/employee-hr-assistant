@@ -15,6 +15,11 @@ notes/
 # Local MLflow store of the offline evals
 evals/mlflow.db
 evals/mlartifacts/
+evals/mlflow-server.log
+# MLflow's default store, created when the location isn't set explicitly
+mlruns/
+# Ragas' cache of paid model responses (one folder per model and settings fingerprint)
+evals/.ragas_cache/
 
 # Build artifacts
 dist/

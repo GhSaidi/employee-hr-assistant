@@ -623,6 +623,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "employee-hr-assistant" },
+    { name = "httpx2" },
     { name = "langchain-community" },
     { name = "langchain-openai" },
     { name = "mlflow" },
@@ -643,6 +644,7 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "employee-hr-assistant", editable = "../" },
+    { name = "httpx2", specifier = ">=2.7.0,<3" },
     { name = "langchain-community", specifier = "<0.4.2" },
     { name = "langchain-openai" },
     { name = "mlflow", specifier = ">=3.18.0,<4" },

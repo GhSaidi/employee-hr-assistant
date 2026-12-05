@@ -1,0 +1,193 @@
+"""Model clients for the evaluations, all metered by one UsageTracker.
+
+The API key comes from OPENAI_API_KEY (the OpenAI SDK and LangChain read it from
+the environment); it is never passed around or logged. Tests pass a fake key and
+a fake transport instead.
+"""
+
+import hashlib
+import json
+import warnings
+from collections.abc import Mapping
+from importlib.metadata import version
+from pathlib import Path
+
+import httpx2 as httpx  # the HTTP library openai 3.x is built on (see usage.py)
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from openai import AsyncOpenAI, OpenAIError
+from ragas.cache import DiskCacheBackend
+
+# The real classes; ragas.llms / ragas.embeddings export deprecation aliases.
+from ragas.embeddings.base import (
+    BaseRagasEmbedding,
+    LangchainEmbeddingsWrapper,
+    embedding_factory,
+)
+from ragas.llms import llm_factory
+from ragas.llms.base import InstructorLLM, LangchainLLMWrapper
+
+from .settings import (
+    EMBEDDING_MODEL,
+    GENERATOR_MODEL,
+    JUDGE_MODEL,
+    MAX_COMPLETION_TOKENS,
+    RAGAS_CACHE_DIR,
+)
+from .usage import UsageTracker
+
+REQUEST_TIMEOUT_S = 120.0  # reasoning models can think for a while
+
+# The judge's request settings. Ragas detects reasoning models by a whole-number
+# version after "gpt-", so it misses "gpt-6.2-sol" and would send temperature, top_p
+# and max_tokens. We set the parameters ourselves: only the output cap, under the
+# name reasoning models expect.
+JUDGE_REQUEST_SETTINGS: Mapping[str, object] = {
+    "max_completion_tokens": MAX_COMPLETION_TOKENS
+}
+
+# Libraries that turn a prompt into the request actually sent; their versions are
+# part of the cache fingerprint.
+REQUEST_LIBRARIES = ("ragas", "instructor", "langchain-openai")
+
+
+def cache_for(
+    model: str,
+    request_settings: Mapping[str, object],
+    base_dir: Path = RAGAS_CACHE_DIR,
+) -> DiskCacheBackend:
+    """A cache folder per model and per everything else that shapes its answers.
+
+    Ragas' cache key covers only the prompt and the call's arguments: not the model,
+    the request settings or the library versions. So those pick the folder instead
+    (<model>/<fingerprint>/, explained by its settings.json). Change any of them and
+    the cache starts empty; change it back and the earlier answers are reused.
+    """
+    fingerprint = {
+        "model": model,
+        "request_settings": dict(request_settings),
+        "library_versions": {name: version(name) for name in REQUEST_LIBRARIES},
+    }
+    text = json.dumps(fingerprint, sort_keys=True, indent=2)
+    folder = base_dir / model / hashlib.sha256(text.encode()).hexdigest()[:12]
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "settings.json").write_text(text + "\n")
+    return DiskCacheBackend(cache_dir=str(folder))
+
+
+class SyncRequestRefusedError(OpenAIError):
+    """The generator made a sync request, which is never sent (see SyncCallsRefused).
+
+    An OpenAIError, so the OpenAI SDK raises it as it is: no retries, and no generic
+    "Connection error" in its place.
+    """
+
+
+class SyncCallsRefused(httpx.BaseTransport):
+    """The generator's sync network layer: refuses every request before it's sent.
+
+    Ragas 0.4.3 bug: its sync generate_text ignores bypass_temperature (only the
+    async agenerate_text honors it) and would send temperature=0.01, which reasoning
+    models reject. Ragas' question generator only uses the async path, so a sync
+    request means something changed: fail loudly and send nothing.
+    """
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        raise SyncRequestRefusedError(
+            "Sync generator requests are disabled: Ragas' sync path sends a "
+            "temperature reasoning models reject. Use the async API."
+        )
+
+
+def judge_llm(
+    tracker: UsageTracker,
+    *,
+    use_cache: bool = True,
+    api_key: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> InstructorLLM:
+    client = AsyncOpenAI(
+        api_key=api_key,
+        http_client=tracker.async_http_client(REQUEST_TIMEOUT_S, transport),
+    )
+    cache = cache_for(JUDGE_MODEL, JUDGE_REQUEST_SETTINGS) if use_cache else None
+    llm = llm_factory(JUDGE_MODEL, client=client, cache=cache)
+    if not isinstance(llm, InstructorLLM):
+        raise TypeError(f"Unexpected Ragas LLM type: {type(llm).__name__}")
+    # Replace Ragas' defaults entirely (see JUDGE_REQUEST_SETTINGS); a copy, so
+    # nothing Ragas does to its dict can change the constant.
+    llm.model_args = dict(JUDGE_REQUEST_SETTINGS)
+    return llm
+
+
+def judge_embeddings(
+    tracker: UsageTracker,
+    *,
+    api_key: str | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> BaseRagasEmbedding:
+    client = AsyncOpenAI(
+        api_key=api_key,
+        http_client=tracker.async_http_client(REQUEST_TIMEOUT_S, transport),
+    )
+    embeddings = embedding_factory("openai", model=EMBEDDING_MODEL, client=client)
+    if not isinstance(embeddings, BaseRagasEmbedding):
+        raise TypeError(
+            f"Unexpected Ragas embeddings type: {type(embeddings).__name__}"
+        )
+    return embeddings
+
+
+def generator_llm(
+    tracker: UsageTracker,
+    *,
+    use_cache: bool = True,
+    api_key: str | None = None,
+    async_transport: httpx.AsyncBaseTransport | None = None,
+) -> LangchainLLMWrapper:
+    """The test set generator still takes LangChain models in Ragas 0.4.3."""
+    bypass_temperature = True  # reasoning models reject custom temperatures
+    bypass_n = True  # reasoning models reject n > 1: one completion per request
+    chat = ChatOpenAI(
+        model=GENERATOR_MODEL,
+        max_completion_tokens=MAX_COMPLETION_TOKENS,
+        api_key=api_key,  # pyright: ignore[reportArgumentType]  # None = read the environment
+        # Without our own clients, LangChain would create unmetered ones.
+        http_client=httpx.Client(transport=SyncCallsRefused()),
+        http_async_client=tracker.async_http_client(REQUEST_TIMEOUT_S, async_transport),
+    )
+    request_settings = {
+        "max_completion_tokens": MAX_COMPLETION_TOKENS,
+        "bypass_temperature": bypass_temperature,
+        "bypass_n": bypass_n,
+    }
+    cache = cache_for(GENERATOR_MODEL, request_settings) if use_cache else None
+    with warnings.catch_warnings():
+        # Deprecated for metrics, but still the generator's interface in Ragas 0.4.3.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        return LangchainLLMWrapper(
+            chat,
+            cache=cache,
+            bypass_temperature=bypass_temperature,
+            bypass_n=bypass_n,
+        )
+
+
+def generator_embeddings(
+    tracker: UsageTracker,
+    *,
+    api_key: str | None = None,
+    transport: httpx.BaseTransport | None = None,
+    async_transport: httpx.AsyncBaseTransport | None = None,
+) -> LangchainEmbeddingsWrapper:
+    embeddings = OpenAIEmbeddings(
+        model=EMBEDDING_MODEL,
+        api_key=api_key,  # pyright: ignore[reportArgumentType]  # None = read the environment
+        http_client=tracker.http_client(REQUEST_TIMEOUT_S, transport),
+        http_async_client=tracker.async_http_client(REQUEST_TIMEOUT_S, async_transport),
+        # Otherwise it downloads tiktoken's tokenizer files (a network call) to
+        # split long texts; our chunks are far below the model's limit.
+        check_embedding_ctx_length=False,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        return LangchainEmbeddingsWrapper(embeddings)
