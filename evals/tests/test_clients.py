@@ -5,6 +5,8 @@ from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
 
+import dotenv
+import dotenv.main
 import pytest
 from fake_openai import KEY_FRAGMENT, FakeOpenAI
 from langchain_core.prompt_values import StringPromptValue
@@ -14,6 +16,7 @@ from ragas.cache import DiskCacheBackend
 from hr_assistant_evals import clients, pilot
 from hr_assistant_evals.settings import (
     EMBEDDING_MODEL,
+    EVALS_API_KEY_VARIABLE,
     GENERATOR_MODEL,
     JUDGE_MODEL,
     MAX_COMPLETION_TOKENS,
@@ -156,41 +159,95 @@ def test_judge_cache_uses_the_settings_it_sends(
     assert used == [dict(clients.JUDGE_REQUEST_SETTINGS)]
 
 
-def offline_clients(monkeypatch: pytest.MonkeyPatch, fake: FakeOpenAI) -> None:
-    """Make the pilot build its clients against the fake API."""
+def offline_clients(monkeypatch: pytest.MonkeyPatch, fake: FakeOpenAI) -> list[str]:
+    """Make the pilot build its clients against the fake API.
 
-    def judge(usage: UsageTracker, use_cache: bool) -> object:
+    Returns the list of API keys the pilot handed to each client, in order.
+    """
+    keys: list[str] = []
+
+    def judge(usage: UsageTracker, use_cache: bool, api_key: str) -> object:
+        keys.append(api_key)
         return clients.judge_llm(
-            usage, use_cache=use_cache, api_key=FAKE_KEY, transport=fake.transport()
+            usage, use_cache=use_cache, api_key=api_key, transport=fake.transport()
         )
 
-    def generator(usage: UsageTracker, use_cache: bool) -> object:
+    def generator(usage: UsageTracker, use_cache: bool, api_key: str) -> object:
+        keys.append(api_key)
         return clients.generator_llm(
             usage,
             use_cache=use_cache,
-            api_key=FAKE_KEY,
+            api_key=api_key,
             async_transport=fake.transport(),
         )
 
-    def embeddings(usage: UsageTracker) -> object:
+    def embeddings(usage: UsageTracker, api_key: str) -> object:
+        keys.append(api_key)
         return clients.judge_embeddings(
-            usage, api_key=FAKE_KEY, transport=fake.transport()
+            usage, api_key=api_key, transport=fake.transport()
         )
 
     monkeypatch.setattr(pilot, "judge_llm", judge)
     monkeypatch.setattr(pilot, "generator_llm", generator)
     monkeypatch.setattr(pilot, "judge_embeddings", embeddings)
+    return keys
 
 
 def test_check_reports_ok_for_every_model(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = FakeOpenAI()
-    offline_clients(monkeypatch, fake)
+    keys = offline_clients(monkeypatch, fake)
     usage = tracker()
 
-    results = asyncio.run(pilot.run_check(usage))
+    results = asyncio.run(pilot.run_check(usage, FAKE_KEY))
 
     assert results == {JUDGE_MODEL: "ok", GENERATOR_MODEL: "ok", EMBEDDING_MODEL: "ok"}
     assert usage.requests == 3
+    assert keys == [FAKE_KEY] * 3  # every client got the evals' key explicitly
+
+
+def test_evals_key_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(EVALS_API_KEY_VARIABLE, " key-from-environment ")
+
+    assert clients.evals_api_key() == "key-from-environment"
+
+
+def test_missing_evals_key_never_falls_back_to_the_app_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(EVALS_API_KEY_VARIABLE, raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "the-app-key")
+
+    with pytest.raises(clients.MissingApiKeyError, match=EVALS_API_KEY_VARIABLE):
+        clients.evals_api_key()
+
+
+def test_evals_key_file_is_read_and_the_environment_wins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The real loader on a temporary file (conftest blocks it for real secrets).
+    monkeypatch.setattr(dotenv, "load_dotenv", dotenv.main.load_dotenv)
+    env_file = tmp_path / "evals.env"
+    env_file.write_text(f"{EVALS_API_KEY_VARIABLE}=key-from-file\n")
+    monkeypatch.delenv(EVALS_API_KEY_VARIABLE, raising=False)
+
+    assert clients.evals_api_key(env_file) == "key-from-file"
+
+    monkeypatch.setenv(EVALS_API_KEY_VARIABLE, "key-from-environment")
+    assert clients.evals_api_key(env_file) == "key-from-environment"
+
+
+def test_check_without_a_key_starts_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv(EVALS_API_KEY_VARIABLE, raising=False)
+
+    def no_server(*args: object, **kwargs: object) -> None:
+        pytest.fail("the MLflow server must not start without a key")
+
+    monkeypatch.setattr(pilot, "mlflow_server", no_server)
+
+    assert pilot.main(["check"]) == 2
+    assert EVALS_API_KEY_VARIABLE in capsys.readouterr().err
 
 
 def test_check_stops_when_the_budget_refuses_the_judge(
@@ -201,15 +258,18 @@ def test_check_stops_when_the_budget_refuses_the_judge(
     built: list[str] = []
     offline_generator = pilot.generator_llm
 
-    def recording_generator(usage: UsageTracker, use_cache: bool) -> object:
+    def recording_generator(
+        usage: UsageTracker, use_cache: bool, api_key: str
+    ) -> object:
         built.append(GENERATOR_MODEL)
-        return offline_generator(usage, use_cache=use_cache)
+        return offline_generator(usage, use_cache=use_cache, api_key=api_key)
 
     monkeypatch.setattr(pilot, "generator_llm", recording_generator)
+    no_budget = UsageTracker(PRICES, budget_usd=Decimal("0"))
 
     # The judge's refusal arrives wrapped by instructor; it must still stop the check.
     with pytest.raises(BudgetExceededError):
-        asyncio.run(pilot.run_check(UsageTracker(PRICES, budget_usd=Decimal("0"))))
+        asyncio.run(pilot.run_check(no_budget, FAKE_KEY))
 
     assert built == []  # stopped at the judge: the generator was never built
     assert fake.requests == []
@@ -220,7 +280,7 @@ def test_check_hides_authentication_error_details(
 ) -> None:
     offline_clients(monkeypatch, FakeOpenAI(unauthorized=True))
 
-    results = asyncio.run(pilot.run_check(tracker()))
+    results = asyncio.run(pilot.run_check(tracker(), FAKE_KEY))
 
     assert set(results.values()) == {pilot.AUTHENTICATION_FAILED}
     assert not any(KEY_FRAGMENT in result for result in results.values())
@@ -241,7 +301,7 @@ def test_check_reports_a_rejected_model_and_continues(
 ) -> None:
     offline_clients(monkeypatch, FakeOpenAI(fail_models=frozenset({GENERATOR_MODEL})))
 
-    results = asyncio.run(pilot.run_check(tracker()))
+    results = asyncio.run(pilot.run_check(tracker(), FAKE_KEY))
 
     assert results[JUDGE_MODEL] == "ok"
     assert results[GENERATOR_MODEL].startswith("failed:")

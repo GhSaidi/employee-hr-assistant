@@ -15,6 +15,7 @@ Each run starts its own local MLflow server (127.0.0.1 only) and stops it at the
 
 import argparse
 import asyncio
+import sys
 from collections.abc import Awaitable, Callable
 from decimal import Decimal, InvalidOperation
 
@@ -23,9 +24,16 @@ from langchain_core.prompt_values import StringPromptValue
 from openai import AuthenticationError
 from pydantic import BaseModel
 
-from .clients import generator_llm, judge_embeddings, judge_llm
+from .clients import (
+    MissingApiKeyError,
+    evals_api_key,
+    generator_llm,
+    judge_embeddings,
+    judge_llm,
+)
 from .settings import (
     EMBEDDING_MODEL,
+    EVALS_API_KEY_VARIABLE,
     GENERATOR_MODEL,
     JUDGE_MODEL,
     MAX_COMPLETION_TOKENS,
@@ -35,7 +43,7 @@ from .settings import (
 from .tracking import mlflow_server, start_tracking
 from .usage import BudgetExceededError, UsageTracker, find_cause
 
-AUTHENTICATION_FAILED = "failed: authentication failed (check OPENAI_API_KEY)"
+AUTHENTICATION_FAILED = f"failed: authentication failed (check {EVALS_API_KEY_VARIABLE} and its permissions)"
 
 
 class _Ping(BaseModel):
@@ -49,16 +57,18 @@ def _failure(error: Exception) -> str:
     return f"failed: {type(error).__name__}: {error}"[:500]
 
 
-async def run_check(tracker: UsageTracker) -> dict[str, str]:
+async def run_check(tracker: UsageTracker, api_key: str) -> dict[str, str]:
     """One call per model; returns 'ok' or the error per model. Never cached."""
     checks: dict[str, Callable[[], Awaitable[object]]] = {
-        JUDGE_MODEL: lambda: judge_llm(tracker, use_cache=False).agenerate(
-            'Reply with the JSON object {"ok": true}.', _Ping
+        JUDGE_MODEL: lambda: judge_llm(
+            tracker, use_cache=False, api_key=api_key
+        ).agenerate('Reply with the JSON object {"ok": true}.', _Ping),
+        GENERATOR_MODEL: lambda: generator_llm(
+            tracker, use_cache=False, api_key=api_key
+        ).agenerate_text(StringPromptValue(text="Reply with the single word: ok")),
+        EMBEDDING_MODEL: lambda: judge_embeddings(tracker, api_key=api_key).aembed_text(
+            "ok"
         ),
-        GENERATOR_MODEL: lambda: generator_llm(tracker, use_cache=False).agenerate_text(
-            StringPromptValue(text="Reply with the single word: ok")
-        ),
-        EMBEDDING_MODEL: lambda: judge_embeddings(tracker).aembed_text("ok"),
     }
     results: dict[str, str] = {}
     for model, check in checks.items():
@@ -111,6 +121,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "ui":
         return serve_ui(args.port)
 
+    try:
+        api_key = evals_api_key()  # before anything starts: no key, no run
+    except MissingApiKeyError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     tracker = UsageTracker(PRICES, budget_usd=args.budget)
     with mlflow_server() as server:
         start_tracking(server.uri)  # before any client exists, so calls are traced
@@ -124,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
                     "budget_usd": str(args.budget),
                 }
             )
-            results = asyncio.run(run_check(tracker))
+            results = asyncio.run(run_check(tracker, api_key))
             mlflow.log_dict(results, "check_results.json")
             mlflow.log_metrics(tracker.summary())
 

@@ -9,6 +9,12 @@ from employee_hr_assistant.rag import direct
 EVALS_DIR = Path(__file__).resolve().parents[2]
 DATASETS_DIR = EVALS_DIR / "datasets"
 
+# The evals' own OpenAI key (git-ignored file; see evals/.env.example). It is not the
+# app's OPENAI_API_KEY: the app's key lacks Chat Completions, which the judge and the
+# generator need, and the deployed app's key must not be used for evals.
+EVALS_ENV_FILE = EVALS_DIR / ".env"
+EVALS_API_KEY_VARIABLE = "EVALS_OPENAI_API_KEY"
+
 # Local MLflow store inside evals/ (git-ignored), served by a local MLflow server
 # started from MLFLOW_STORE_DIR. The names are relative to that folder, and in server
 # mode MLflow stores only server-relative addresses (mlflow-artifacts:/...), so the

@@ -1,20 +1,24 @@
 """Model clients for the evaluations, all metered by one UsageTracker.
 
-The API key comes from OPENAI_API_KEY (the OpenAI SDK and LangChain read it from
-the environment); it is never passed around or logged. Tests pass a fake key and
-a fake transport instead.
+Every client gets the evals' own API key explicitly (see evals_api_key): none may
+fall back to the app's OPENAI_API_KEY, which the OpenAI SDK and LangChain would
+otherwise read from the environment. The key is never logged. Tests pass a fake key
+and a fake transport instead.
 """
 
 import hashlib
 import json
+import os
 import warnings
 from collections.abc import Mapping
 from importlib.metadata import version
 from pathlib import Path
 
+import dotenv
 import httpx2 as httpx  # the HTTP library openai 3.x is built on (see usage.py)
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from openai import AsyncOpenAI, OpenAIError
+from pydantic import SecretStr
 from ragas.cache import DiskCacheBackend
 
 # The real classes; ragas.llms / ragas.embeddings export deprecation aliases.
@@ -28,6 +32,8 @@ from ragas.llms.base import InstructorLLM, LangchainLLMWrapper
 
 from .settings import (
     EMBEDDING_MODEL,
+    EVALS_API_KEY_VARIABLE,
+    EVALS_ENV_FILE,
     GENERATOR_MODEL,
     JUDGE_MODEL,
     MAX_COMPLETION_TOKENS,
@@ -36,6 +42,28 @@ from .settings import (
 from .usage import UsageTracker
 
 REQUEST_TIMEOUT_S = 120.0  # reasoning models can think for a while
+
+
+class MissingApiKeyError(RuntimeError):
+    """The evals' own key isn't configured; nothing is sent."""
+
+
+def evals_api_key(env_file: Path = EVALS_ENV_FILE) -> str:
+    """The evals' OpenAI key, from the environment or else from evals/.env.
+
+    A variable already set in the environment wins (how CI or another machine can
+    provide it without a file). Never falls back to the app's OPENAI_API_KEY: if
+    the evals' key is missing, refuse to start (fail closed).
+    """
+    dotenv.load_dotenv(env_file)  # override=False by default: the environment wins
+    key = os.environ.get(EVALS_API_KEY_VARIABLE, "").strip()
+    if not key:
+        raise MissingApiKeyError(
+            f"{EVALS_API_KEY_VARIABLE} is not set. Create evals/.env from "
+            "evals/.env.example, or set the variable in the environment."
+        )
+    return key
+
 
 # The judge's request settings. Ragas detects reasoning models by a whole-number
 # version after "gpt-", so it misses "gpt-6.2-sol" and would send temperature, top_p
@@ -102,7 +130,7 @@ def judge_llm(
     tracker: UsageTracker,
     *,
     use_cache: bool = True,
-    api_key: str | None = None,
+    api_key: str,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> InstructorLLM:
     client = AsyncOpenAI(
@@ -122,7 +150,7 @@ def judge_llm(
 def judge_embeddings(
     tracker: UsageTracker,
     *,
-    api_key: str | None = None,
+    api_key: str,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> BaseRagasEmbedding:
     client = AsyncOpenAI(
@@ -141,7 +169,7 @@ def generator_llm(
     tracker: UsageTracker,
     *,
     use_cache: bool = True,
-    api_key: str | None = None,
+    api_key: str,
     async_transport: httpx.AsyncBaseTransport | None = None,
 ) -> LangchainLLMWrapper:
     """The test set generator still takes LangChain models in Ragas 0.4.3."""
@@ -150,7 +178,7 @@ def generator_llm(
     chat = ChatOpenAI(
         model=GENERATOR_MODEL,
         max_completion_tokens=MAX_COMPLETION_TOKENS,
-        api_key=api_key,  # pyright: ignore[reportArgumentType]  # None = read the environment
+        api_key=SecretStr(api_key),  # LangChain's type; shows as ****** if printed
         # Without our own clients, LangChain would create unmetered ones.
         http_client=httpx.Client(transport=SyncCallsRefused()),
         http_async_client=tracker.async_http_client(REQUEST_TIMEOUT_S, async_transport),
@@ -175,13 +203,13 @@ def generator_llm(
 def generator_embeddings(
     tracker: UsageTracker,
     *,
-    api_key: str | None = None,
+    api_key: str,
     transport: httpx.BaseTransport | None = None,
     async_transport: httpx.AsyncBaseTransport | None = None,
 ) -> LangchainEmbeddingsWrapper:
     embeddings = OpenAIEmbeddings(
         model=EMBEDDING_MODEL,
-        api_key=api_key,  # pyright: ignore[reportArgumentType]  # None = read the environment
+        api_key=SecretStr(api_key),
         http_client=tracker.http_client(REQUEST_TIMEOUT_S, transport),
         http_async_client=tracker.async_http_client(REQUEST_TIMEOUT_S, async_transport),
         # Otherwise it downloads tiktoken's tokenizer files (a network call) to
