@@ -20,6 +20,11 @@ dependencies = [
     "rapidfuzz>=3.14.7,<4",        # Ragas 0.4.3's default prechunked transforms need it, but Ragas lists it only in its "all" extra
 ]
 
+# MLflow plugin: records the git user name and a repository-relative source path
+# instead of the OS account name and an absolute path (see run_context.py).
+[project.entry-points."mlflow.run_context_provider"]
+hr_assistant_evals = "hr_assistant_evals.run_context:ProjectRunContext"
+
 [dependency-groups]
 test = ["pytest>=9.2.0"]
 quality = ["pyright>=1.1.414", "ruff>=0.17.5"]

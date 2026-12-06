@@ -46,6 +46,7 @@ from .generation import (
     run_generation,
     select_chunks,
 )
+from .run_context import IdentityError, require_identity
 from .settings import (
     CANDIDATES_DIR,
     EMBEDDING_MODEL,
@@ -359,7 +360,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         api_key = evals_api_key()  # before anything starts: no key, no run
-    except MissingApiKeyError as error:
+        require_identity()  # runs and traces must record the git user, not the OS account
+    except (MissingApiKeyError, IdentityError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     if args.command == "generate":
