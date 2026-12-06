@@ -68,6 +68,7 @@ CI (`.github/workflows/ci.yaml`) runs on pushes to `main` and `feature/ci` (the 
 ## Engineering principles
 
 - Make correctness hold by design, not by a one-time check. Derive dependent values from their source (e.g. `direct.TOP_K`, never a copied `4`), keep parameters that can change independently uncoupled, and don't trade robustness for a negligible saving.
+- Keep setup reproducible: a fresh clone must work with the commands documented here and in the README. No manual one-off steps (downloads, file copies, OS-specific stores): let the code fetch or create what it needs, idempotently and verified, and do every free, failure-prone setup step before the first paid call.
 
 ## Testing conventions
 
