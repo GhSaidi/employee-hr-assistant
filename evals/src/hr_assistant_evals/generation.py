@@ -13,8 +13,10 @@ so a pilot gives the cost per chunk and the cost per question.
 """
 
 import re
+from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any, cast
 
 from employee_hr_assistant.rag import direct
 from ragas.dataset_schema import SingleTurnSample
@@ -23,6 +25,10 @@ from ragas.llms.base import BaseRagasLLM
 from ragas.run_config import RunConfig
 from ragas.testset import TestsetGenerator
 from ragas.testset.graph import KnowledgeGraph, Node, NodeType
+from ragas.testset.synthesizers import (
+    default_query_distribution,  # pyright: ignore[reportUnknownVariableType]  # returns BaseSynthesizer[Unknown]
+)
+from ragas.testset.synthesizers.base import BaseSynthesizer
 from ragas.testset.synthesizers.multi_hop.abstract import (
     MultiHopAbstractQuerySynthesizer,
 )
@@ -33,6 +39,7 @@ from ragas.testset.synthesizers.single_hop.specific import (
     SingleHopSpecificQuerySynthesizer,
 )
 from ragas.testset.synthesizers.testset_schema import Testset
+from ragas.testset.synthesizers.utils import calculate_split_values
 from ragas.testset.transforms import (
     Transforms,
     apply_transforms,
@@ -192,19 +199,47 @@ def enrich(
     apply_transforms(graph, graph_transforms(llm, embeddings), run_config)
 
 
+# Question generators with their share of the questions (Ragas' QueryDistribution,
+# typed here: Ragas leaves BaseSynthesizer's type parameter open).
+type GeneratorPlan = list[tuple[BaseSynthesizer[Any], float]]
+
+
+def question_plan(graph: KnowledgeGraph, llm: BaseRagasLLM) -> GeneratorPlan:
+    """Ragas' default question generators that can work on this graph (free, local).
+
+    Computed here and handed to Ragas, so the plan we report is the one it uses.
+    """
+    return cast(GeneratorPlan, default_query_distribution(llm, graph))
+
+
+def planned_counts(plan: GeneratorPlan, size: int) -> dict[str, int]:
+    """Questions Ragas will ask each generator for: ceil(size x share) each.
+
+    Rounding up means the plan can exceed `size` (3 generators, size 10: 4+4+4).
+    """
+    splits, _ = calculate_split_values([share for _, share in plan], size)
+    return {
+        generator.name: count
+        for (generator, _), count in zip(plan, splits, strict=True)
+    }
+
+
 def generate_testset(
     graph: KnowledgeGraph,
     llm: BaseRagasLLM,
     embeddings: BaseRagasEmbeddings,
+    plan: GeneratorPlan,
     size: int,
     run_config: RunConfig,
 ) -> Testset:
     generator = TestsetGenerator(
         llm=llm, embedding_model=embeddings, knowledge_graph=graph
     )
-    # Ragas types the unused query_distribution parameter with an unparameterized
-    # generic (BaseSynthesizer[Unknown]); the result is checked just below.
-    testset = generator.generate(testset_size=size, run_config=run_config)  # pyright: ignore[reportUnknownMemberType]
+    # Ragas types query_distribution with an unparameterized generic
+    # (BaseSynthesizer[Unknown]); the result is checked just below.
+    testset = generator.generate(  # pyright: ignore[reportUnknownMemberType]
+        testset_size=size, query_distribution=list(plan), run_config=run_config
+    )
     if not isinstance(testset, Testset):
         raise TypeError(f"Unexpected Ragas result: {type(testset).__name__}")
     return testset
@@ -226,6 +261,11 @@ def relevant_pages(
     return tuple(found)
 
 
+def sample_id(number: int) -> str:
+    """The dataset id of the number-th generated sample (from 1): ragas-001, ..."""
+    return f"{PROVENANCE}-{number:03d}"
+
+
 def candidate(
     number: int,
     sample: SingleTurnSample,
@@ -237,7 +277,7 @@ def candidate(
     if question_type is None:
         raise ValueError(f"Unknown synthesizer {synthesizer!r}")
     return EvalSample(
-        id=f"{PROVENANCE}-{number:03d}",
+        id=sample_id(number),
         question=sample.user_input or "",
         question_type=question_type,
         reference_answer=sample.reference,
@@ -280,6 +320,18 @@ class GenerationResult:
     rejected: list[dict[str, object]]
     graph_usage: PhaseUsage
     question_usage: PhaseUsage | None  # None: questions skipped (graph only)
+    requested: int = 0  # questions asked for (testset size)
+    # Questions Ragas planned per generator, and which generator made each sample (by
+    # dataset id). Empty when the questions were skipped.
+    planned: Mapping[str, int] = field(default_factory=dict[str, int])
+    generator_of: Mapping[str, str] = field(default_factory=dict[str, str])
+
+    def generated_by(self) -> dict[str, int]:
+        """Samples Ragas returned per generator, accepted or not."""
+        return dict(Counter(self.generator_of.values()))
+
+    def accepted_by(self) -> dict[str, int]:
+        return dict(Counter(self.generator_of[c.id] for c in self.candidates))
 
 
 def run_generation(
@@ -305,11 +357,23 @@ def run_generation(
     if graph_only:
         return GenerationResult(graph, 0, [], [], graph_usage, None)
 
+    plan = question_plan(graph, llm)
     start = tracker.snapshot()
-    testset = generate_testset(graph, llm, embeddings, size, ragas_run_config())
+    testset = generate_testset(graph, llm, embeddings, plan, size, ragas_run_config())
     question_usage = tracker.since(start)
 
     candidates, rejected = candidates_from(testset, pages)
     return GenerationResult(
-        graph, len(testset.samples), candidates, rejected, graph_usage, question_usage
+        graph,
+        len(testset.samples),
+        candidates,
+        rejected,
+        graph_usage,
+        question_usage,
+        requested=size,
+        planned=planned_counts(plan, size),
+        generator_of={
+            sample_id(number): sample.synthesizer_name
+            for number, sample in enumerate(testset.samples, start=1)
+        },
     )

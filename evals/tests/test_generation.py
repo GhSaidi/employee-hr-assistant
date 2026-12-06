@@ -1,6 +1,7 @@
 import os
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fake_openai import FakeOpenAI
@@ -280,6 +281,7 @@ def test_graph_and_questions_are_metered_separately(
         return generated_testset()
 
     monkeypatch.setattr(generation, "enrich", enrich)
+    monkeypatch.setattr(generation, "question_plan", fake_plan)
     monkeypatch.setattr(generation, "generate_testset", generate)
     chunks = [chunk("holiday text"), chunk("leave text", LEAVE, 3)]
 
@@ -296,6 +298,52 @@ def test_graph_and_questions_are_metered_separately(
         "knowledge graph: 2 chunks, 2 requests, $0.003, $0.0015 per chunk",
         f"  {GENERATOR_MODEL}: 2000 input (0 cached), 200 output tokens",
     ]
+
+
+def fake_plan(*args: object) -> list[tuple[SimpleNamespace, float]]:
+    """Stands in for Ragas' plan: two generators sharing the questions equally."""
+    return [
+        (SimpleNamespace(name=SINGLE_HOP), 0.5),
+        (SimpleNamespace(name=MULTI_HOP), 0.5),
+    ]
+
+
+def test_ragas_plan_rounds_up_per_generator() -> None:
+    three = [(SimpleNamespace(name=n), 1 / 3) for n in ("a", "b", "c")]
+
+    # ceil(10 / 3) = 4 each: Ragas plans 12 questions when 10 are requested.
+    assert generation.planned_counts(three, 10) == {"a": 4, "b": 4, "c": 4}  # pyright: ignore[reportArgumentType]  # stand-ins with only .name
+
+
+def test_questions_are_counted_per_generator(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_graph(*args: object) -> None:
+        pass
+
+    def generate(*args: object) -> testset_schema.Testset:
+        return generated_testset()
+
+    monkeypatch.setattr(generation, "enrich", no_graph)
+    monkeypatch.setattr(generation, "question_plan", fake_plan)
+    monkeypatch.setattr(generation, "generate_testset", generate)
+    tracker = UsageTracker(PRICES, budget_usd=Decimal("1"))
+    chunks = [chunk("holiday text"), chunk("leave text", LEAVE, 3)]
+
+    result = generation.run_generation(chunks, None, None, tracker, size=4)  # pyright: ignore[reportArgumentType]  # models unused: the paid steps are replaced
+
+    # generated_testset(): 3 single-hop samples (2 rejected) and 1 multi-hop (accepted)
+    assert result.planned == {SINGLE_HOP: 2, MULTI_HOP: 2}
+    assert result.generated_by() == {SINGLE_HOP: 3, MULTI_HOP: 1}
+    assert result.accepted_by() == {SINGLE_HOP: 1, MULTI_HOP: 1}
+    assert result.generator_of["ragas-002"] == MULTI_HOP
+    assert pilot.generator_lines(result) == [
+        "questions by generator: 4 requested, Ragas planned 4 (rounded up per "
+        "generator), 4 generated",
+        f"  {MULTI_HOP}: planned 2, generated 1, accepted 1",
+        f"  {SINGLE_HOP}: planned 2, generated 3, accepted 1",
+    ]
+    metrics = pilot.generator_metrics(result)
+    assert metrics[f"questions.{MULTI_HOP}.generated"] == 1
+    assert metrics["questions.planned"] == 4
 
 
 def test_graph_only_stops_before_the_questions(

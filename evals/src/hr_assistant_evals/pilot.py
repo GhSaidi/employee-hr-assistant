@@ -185,12 +185,56 @@ def generation_report(result: GenerationResult, chunk_count: int) -> list[str]:
         )
     if result.question_usage is None:
         lines.append("questions: skipped (--graph-only)")
-    else:
+        return lines
+    lines.append(
+        f"candidates: {len(result.candidates)} accepted, "
+        f"{len(result.rejected)} rejected"
+    )
+    lines.extend(generator_lines(result))
+    return lines
+
+
+def generator_lines(result: GenerationResult) -> list[str]:
+    """Planned, generated and accepted questions per Ragas generator."""
+    planned_total = sum(result.planned.values())
+    generated, accepted = result.generated_by(), result.accepted_by()
+    lines = [
+        f"questions by generator: {result.requested} requested, Ragas planned "
+        f"{planned_total} (rounded up per generator), {result.generated} generated"
+    ]
+    for name in sorted(result.planned.keys() | generated.keys()):
         lines.append(
-            f"candidates: {len(result.candidates)} accepted, "
-            f"{len(result.rejected)} rejected"
+            f"  {name}: planned {result.planned.get(name, 0)}, generated "
+            f"{generated.get(name, 0)}, accepted {accepted.get(name, 0)}"
         )
     return lines
+
+
+def generator_summary(result: GenerationResult) -> dict[str, object]:
+    """Per-generator counts and which generator made each sample (MLflow artifact)."""
+    return {
+        "requested": result.requested,
+        "planned": dict(result.planned),
+        "generated": result.generated_by(),
+        "accepted": result.accepted_by(),
+        "generator_of": dict(result.generator_of),
+    }
+
+
+def generator_metrics(result: GenerationResult) -> dict[str, float]:
+    metrics: dict[str, float] = {
+        "questions.requested": result.requested,
+        "questions.planned": sum(result.planned.values()),
+        "questions.generated": result.generated,
+    }
+    for kind, counts in (
+        ("planned", result.planned),
+        ("generated", result.generated_by()),
+        ("accepted", result.accepted_by()),
+    ):
+        for name, count in counts.items():
+            metrics[f"questions.{name}.{kind}"] = count
+    return metrics
 
 
 def run_generate(
@@ -256,6 +300,8 @@ def generate(args: argparse.Namespace, api_key: str) -> int:
                         "candidates.rejected": len(result.rejected),
                     }
                 )
+                mlflow.log_metrics(generator_metrics(result))
+                mlflow.log_dict(generator_summary(result), "question_generators.json")
                 paths = save_generation(result, CANDIDATES_DIR, label)
                 for path in paths:
                     mlflow.log_artifact(str(path))
