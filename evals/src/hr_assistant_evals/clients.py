@@ -17,7 +17,7 @@ from pathlib import Path
 import dotenv
 import httpx2 as httpx  # the HTTP library openai 3.x is built on (see usage.py)
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
-from openai import AsyncOpenAI, OpenAIError
+from openai import AsyncOpenAI, OpenAIError, RateLimitError
 from pydantic import SecretStr
 from ragas.cache import DiskCacheBackend
 
@@ -29,6 +29,7 @@ from ragas.embeddings.base import (
 )
 from ragas.llms import llm_factory
 from ragas.llms.base import InstructorLLM, LangchainLLMWrapper
+from ragas.run_config import RunConfig
 
 from .settings import (
     EMBEDDING_MODEL,
@@ -38,10 +39,35 @@ from .settings import (
     JUDGE_MODEL,
     MAX_COMPLETION_TOKENS,
     RAGAS_CACHE_DIR,
+    RAGAS_MAX_ATTEMPTS,
+    RAGAS_MAX_WAIT_S,
+    RAGAS_MAX_WORKERS,
 )
 from .usage import UsageTracker
 
-REQUEST_TIMEOUT_S = 120.0  # reasoning models can think for a while
+REQUEST_TIMEOUT_S = 120  # reasoning models can think for a while
+
+
+def ragas_run_config() -> RunConfig:
+    """A new Ragas run config with our limits, for one wrapper or one call.
+
+    Always a new object: Ragas' LangChain wrappers modify the config they receive
+    (they set exception_types and copy the timeout into the LangChain model).
+    Wrappers need it when they're created: apply_transforms uses its own config only
+    for max_workers and never passes it to the models, which otherwise keep Ragas'
+    defaults (10 attempts, 60 s waits, 180 s timeout).
+
+    Only RateLimitError is retried here (Ragas forces that for OpenAI models too).
+    Every other error stops the call, including our BudgetExceededError. The OpenAI
+    SDK below already retries temporary errors (429, 5xx, timeouts) twice.
+    """
+    return RunConfig(
+        timeout=REQUEST_TIMEOUT_S,
+        max_retries=RAGAS_MAX_ATTEMPTS,  # attempts, despite the name
+        max_wait=RAGAS_MAX_WAIT_S,
+        max_workers=RAGAS_MAX_WORKERS,
+        exception_types=RateLimitError,
+    )
 
 
 class MissingApiKeyError(RuntimeError):
@@ -194,6 +220,7 @@ def generator_llm(
         warnings.simplefilter("ignore", DeprecationWarning)
         return LangchainLLMWrapper(
             chat,
+            run_config=ragas_run_config(),
             cache=cache,
             bypass_temperature=bypass_temperature,
             bypass_n=bypass_n,
@@ -218,4 +245,4 @@ def generator_embeddings(
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
-        return LangchainEmbeddingsWrapper(embeddings)
+        return LangchainEmbeddingsWrapper(embeddings, run_config=ragas_run_config())

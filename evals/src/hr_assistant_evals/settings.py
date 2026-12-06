@@ -2,11 +2,11 @@
 
 from dataclasses import dataclass
 from decimal import Decimal
-from pathlib import Path
 
 from employee_hr_assistant.rag import direct
 
-EVALS_DIR = Path(__file__).resolve().parents[2]
+from . import EVALS_DIR  # set in __init__.py, which needs it before any import
+
 DATASETS_DIR = EVALS_DIR / "datasets"
 
 # The evals' own OpenAI key (git-ignored file; see evals/.env.example). It is not the
@@ -41,11 +41,13 @@ JUDGE_MODEL = "gpt-6.2-sol"
 # Output cap per generator or judge call, hidden reasoning tokens included. It also
 # bounds what a single call can cost.
 MAX_COMPLETION_TOKENS = 4096
-# Ragas runs requests in parallel (default 16) and retries failures (default 10).
-# Fewer parallel requests bound how far a run can overshoot its budget; fewer
-# retries avoid paying again and again for an answer that can't be parsed.
+# Ragas runs requests in parallel (default 16) and repeats failed calls (default 10
+# attempts, waits of up to 60 s). Fewer parallel requests bound how far a run can
+# overshoot its budget; fewer attempts avoid waiting and paying again and again.
+# Ragas' setting is called max_retries but counts attempts: 2 = one retry.
 RAGAS_MAX_WORKERS = 4
-RAGAS_MAX_RETRIES = 2
+RAGAS_MAX_ATTEMPTS = 2
+RAGAS_MAX_WAIT_S = 20
 
 
 @dataclass(frozen=True)
@@ -74,6 +76,14 @@ PRICES = {
     "gpt-4.1-mini": _usd(input="0.40", cached_input="0.10", output="1.60"),
     "text-embedding-3-small": _usd(input="0.02", cached_input="0.02", output="0"),
 }
+
+# Question generation. Candidates are written here for review before they become a
+# dataset. The pilot builds its knowledge graph from two short policies in full, to
+# measure the cost per chunk (each run logs its chunk count as the MLflow param
+# "chunks"; it depends on the current index).
+CANDIDATES_DIR = DATASETS_DIR / "candidates"
+PILOT_SOURCES = ("paid-holidays-policy.pdf", "staff-leave-of-absence-policy.pdf")
+PILOT_TESTSET_SIZE = 10
 
 # The answer step retrieves exactly what the app retrieves.
 APP_TOP_K = direct.TOP_K

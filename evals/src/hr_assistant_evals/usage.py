@@ -67,6 +67,30 @@ class Usage:
             self.output_tokens + other.output_tokens,
         )
 
+    def __sub__(self, other: "Usage") -> "Usage":
+        return Usage(
+            self.input_tokens - other.input_tokens,
+            self.cached_input_tokens - other.cached_input_tokens,
+            self.output_tokens - other.output_tokens,
+        )
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """The tracker's totals at one moment, to measure the phases of a run."""
+
+    usage_by_model: Mapping[str, Usage]
+    requests: int
+
+
+@dataclass(frozen=True)
+class PhaseUsage:
+    """What one phase of a run used: the difference between two snapshots."""
+
+    usage_by_model: Mapping[str, Usage]
+    requests: int
+    cost_usd: Decimal
+
 
 def parse_usage(body: Mapping[str, Any]) -> Usage:
     """Read token usage from a Chat Completions, Responses or Embeddings body."""
@@ -129,6 +153,22 @@ class UsageTracker:
         usage = parse_usage(body)
         self.usage_by_model[model] = self.usage_by_model.get(model, Usage()) + usage
         self.requests += 1
+
+    def snapshot(self) -> Snapshot:
+        return Snapshot(dict(self.usage_by_model), self.requests)  # a copy
+
+    def since(self, start: Snapshot) -> PhaseUsage:
+        """Usage and exact cost since `start` (per model, models unused since left out)."""
+        used = {
+            model: usage - start.usage_by_model.get(model, Usage())
+            for model, usage in self.usage_by_model.items()
+        }
+        used = {model: usage for model, usage in used.items() if usage != Usage()}
+        cost = sum(
+            (cost_usd(usage, self.prices[model]) for model, usage in used.items()),
+            Decimal(0),
+        )
+        return PhaseUsage(used, self.requests - start.requests, cost)
 
     def summary(self) -> dict[str, float]:
         """Flat numbers for MLflow: tokens and cost per model, plus totals.

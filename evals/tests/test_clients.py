@@ -1,17 +1,21 @@
 import argparse
 import asyncio
+import dataclasses
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from decimal import Decimal
 from pathlib import Path
 
 import dotenv
 import dotenv.main
+import httpx2 as httpx  # the HTTP library openai 3.x is built on
 import pytest
 from fake_openai import KEY_FRAGMENT, FakeOpenAI
 from langchain_core.prompt_values import StringPromptValue
+from openai import RateLimitError
 from pydantic import BaseModel
 from ragas.cache import DiskCacheBackend
+from ragas.run_config import RunConfig, add_async_retry
 
 from hr_assistant_evals import clients, pilot
 from hr_assistant_evals.settings import (
@@ -21,8 +25,11 @@ from hr_assistant_evals.settings import (
     JUDGE_MODEL,
     MAX_COMPLETION_TOKENS,
     PRICES,
+    RAGAS_MAX_ATTEMPTS,
+    RAGAS_MAX_WAIT_S,
+    RAGAS_MAX_WORKERS,
 )
-from hr_assistant_evals.usage import BudgetExceededError, UsageTracker
+from hr_assistant_evals.usage import BudgetExceededError, UsageTracker, find_cause
 
 FAKE_KEY = "test-key-not-real"
 
@@ -99,6 +106,85 @@ def test_embeddings_use_the_app_embedding_model() -> None:
 
     assert [r["model"] for r in fake.requests] == [EMBEDDING_MODEL, EMBEDDING_MODEL]
     assert usage.usage_by_model[EMBEDDING_MODEL].input_tokens == 16
+
+
+def assert_our_limits(config: RunConfig) -> None:
+    assert config.max_retries == RAGAS_MAX_ATTEMPTS
+    assert config.max_wait == RAGAS_MAX_WAIT_S
+    assert config.max_workers == RAGAS_MAX_WORKERS
+    assert config.timeout == clients.REQUEST_TIMEOUT_S
+    assert config.exception_types is RateLimitError
+
+
+def test_generator_wrappers_keep_our_limits_not_ragas_defaults() -> None:
+    fake = FakeOpenAI()
+    llm = clients.generator_llm(
+        tracker(), use_cache=False, api_key=FAKE_KEY, async_transport=fake.transport()
+    )
+    embeddings = clients.generator_embeddings(
+        tracker(), api_key=FAKE_KEY, transport=fake.transport()
+    )
+
+    # apply_transforms never passes its config to the models: what they got when
+    # created is what they use (Ragas' default: 10 attempts, 60 s waits, 180 s).
+    assert_our_limits(llm.run_config)
+    assert_our_limits(embeddings.run_config)
+    # Ragas modifies the config it receives, so each wrapper needs its own.
+    assert llm.run_config is not embeddings.run_config
+    # Ragas copies the timeout into the LangChain model, overriding ours otherwise.
+    assert llm.langchain_llm.request_timeout == clients.REQUEST_TIMEOUT_S  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # ChatOpenAI attribute, typed as BaseLanguageModel
+
+
+def test_ragas_retries_rate_limits_but_not_other_errors() -> None:
+    llm = clients.generator_llm(
+        tracker(),
+        use_cache=False,
+        api_key=FAKE_KEY,
+        async_transport=FakeOpenAI().transport(),
+    )
+    config = dataclasses.replace(llm.run_config, max_wait=0)  # no waiting in tests
+    attempts: list[type[Exception]] = []
+
+    def failing(error: Exception) -> Callable[[], Coroutine[None, None, None]]:
+        async def call() -> None:
+            attempts.append(type(error))
+            raise error
+
+        return call
+
+    request = httpx.Request("POST", "https://api.test/v1/chat/completions")
+    rate_limited = RateLimitError(
+        "slow down", response=httpx.Response(429, request=request), body=None
+    )
+    with pytest.raises(RateLimitError):
+        asyncio.run(add_async_retry(failing(rate_limited), config)())
+    with pytest.raises(BudgetExceededError):
+        asyncio.run(add_async_retry(failing(BudgetExceededError("spent")), config)())
+
+    assert attempts == [RateLimitError] * RAGAS_MAX_ATTEMPTS + [BudgetExceededError]
+
+
+def test_budget_refusal_is_not_retried_through_the_generator() -> None:
+    fake = FakeOpenAI()
+    no_budget = UsageTracker(PRICES, budget_usd=Decimal("0"))
+    checks: list[str] = []
+    original = no_budget.check_request
+
+    def counting(model: str) -> None:
+        checks.append(model)
+        original(model)
+
+    no_budget.check_request = counting
+    llm = clients.generator_llm(
+        no_budget, use_cache=False, api_key=FAKE_KEY, async_transport=fake.transport()
+    )
+
+    with pytest.raises(Exception) as caught:
+        asyncio.run(llm.generate(StringPromptValue(text="Reply ok")))
+
+    assert find_cause(caught.value, BudgetExceededError) is not None
+    assert checks == [GENERATOR_MODEL]  # one attempt: neither Ragas nor the SDK retried
+    assert fake.requests == []
 
 
 def cache_folders(base: Path) -> set[Path]:

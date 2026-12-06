@@ -228,3 +228,37 @@ def test_failed_responses_cost_nothing() -> None:
 
     assert tracker.requests == 0
     assert tracker.spent_usd == 0
+
+
+def test_since_measures_one_phase_exactly() -> None:
+    other = Price(
+        input=Decimal("1.00"), cached_input=Decimal("0.05"), output=Decimal("5")
+    )
+    tracker = UsageTracker({**PRICES, "other-model": other}, budget_usd=Decimal("1"))
+    body = {"usage": {"prompt_tokens": 100, "completion_tokens": 20}}
+    tracker.record("judge-model", body)  # an earlier phase
+
+    start = tracker.snapshot()
+    tracker.record("judge-model", body)
+    tracker.record("other-model", body)
+    phase = tracker.since(start)
+
+    assert phase.usage_by_model == {
+        "judge-model": Usage(100, 0, 20),
+        "other-model": Usage(100, 0, 20),
+    }
+    assert phase.requests == 2
+    # judge 100 x 2.00 + 20 x 10.00 = 400; other 100 x 1.00 + 20 x 5 = 200 (per 1M)
+    assert phase.cost_usd == Decimal("0.0006")
+    assert tracker.spent_usd == Decimal("0.0006") + Decimal("0.0004")
+
+
+def test_since_leaves_out_models_unused_in_the_phase() -> None:
+    tracker = UsageTracker(PRICES, budget_usd=Decimal("1"))
+    tracker.record("judge-model", {"usage": {"prompt_tokens": 5}})
+
+    phase = tracker.since(tracker.snapshot())
+
+    assert phase.usage_by_model == {}
+    assert phase.requests == 0
+    assert phase.cost_usd == 0

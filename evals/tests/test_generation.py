@@ -1,0 +1,338 @@
+import os
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from fake_openai import FakeOpenAI
+from ragas.dataset_schema import SingleTurnSample
+from ragas.testset.graph import KnowledgeGraph, NodeType
+from ragas.testset.synthesizers import (
+    default_query_distribution,  # pyright: ignore[reportUnknownVariableType]  # returns BaseSynthesizer[Unknown]
+    testset_schema,  # module import: pytest would collect Test* names
+)
+
+import hr_assistant_evals
+from hr_assistant_evals import clients, generation, pilot
+from hr_assistant_evals.dataset import PageRef, QuestionType, load_dataset
+from hr_assistant_evals.generation import Chunk
+from hr_assistant_evals.settings import (
+    EMBEDDING_MODEL,
+    EVALS_API_KEY_VARIABLE,
+    GENERATOR_MODEL,
+    PRICES,
+)
+from hr_assistant_evals.usage import PhaseUsage, UsageTracker
+
+NO_USAGE = PhaseUsage(usage_by_model={}, requests=0, cost_usd=Decimal(0))
+SINGLE_HOP = "single_hop_specific_query_synthesizer"
+MULTI_HOP = "multi_hop_abstract_query_synthesizer"
+
+HOLIDAYS = "holidays.pdf"
+LEAVE = "leave.pdf"
+
+
+def chunk(text: str, source: str = HOLIDAYS, page: int = 1, number: int = 1) -> Chunk:
+    return Chunk(text, source, page, number)
+
+
+# --- tiktoken -------------------------------------------------------------------
+
+
+def test_tiktoken_cache_is_in_the_project() -> None:
+    cache = hr_assistant_evals.TIKTOKEN_CACHE_DIR
+
+    assert os.environ["TIKTOKEN_CACHE_DIR"] == str(cache)
+    assert cache.parent == hr_assistant_evals.EVALS_DIR
+
+
+def test_generate_loads_the_tokenizer_before_anything_is_paid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(EVALS_API_KEY_VARIABLE, "test-key-not-real")
+
+    def download_fails() -> None:
+        raise OSError("download failed")
+
+    def must_not_run(*args: object, **kwargs: object) -> None:
+        pytest.fail("nothing may start before the tokenizer is ready")
+
+    monkeypatch.setattr(pilot, "prepare_tokenizer", download_fails)
+    monkeypatch.setattr(pilot, "read_index_chunks", must_not_run)
+    monkeypatch.setattr(pilot, "mlflow_server", must_not_run)
+    monkeypatch.setattr(pilot, "generator_llm", must_not_run)
+
+    with pytest.raises(OSError, match="download failed"):
+        pilot.main(["generate", "--budget", "1"])
+
+
+def test_generate_requires_a_budget() -> None:
+    with pytest.raises(SystemExit):
+        pilot.main(["generate"])
+
+
+# --- chunks ---------------------------------------------------------------------
+
+
+def test_chunks_keep_the_app_labels() -> None:
+    chunks = generation.chunks_from_index(
+        ["text"], [{"source": HOLIDAYS, "page": 2, "chunk": 3}]
+    )
+
+    assert chunks == [Chunk("text", HOLIDAYS, 2, 3)]
+
+
+def test_chunks_without_labels_are_refused() -> None:
+    with pytest.raises(ValueError, match="without source"):
+        generation.chunks_from_index(["text"], [{"source": HOLIDAYS, "page": 2}])
+
+
+def test_repeated_last_chunk_of_a_page_is_skipped() -> None:
+    first = chunk("a b c information; or,", number=1)
+    repeated = chunk("information; or,", number=2)  # only the end of `first`
+    next_page = chunk("information; or,", page=2, number=1)  # another page: kept
+
+    selected = generation.select_chunks([next_page, repeated, first], [HOLIDAYS])
+
+    assert selected == [first, next_page]
+
+
+def test_repeated_chunk_is_found_whatever_the_whitespace() -> None:
+    # The app joins words with single spaces today; the check mustn't depend on it.
+    first = chunk("a b\ninformation;\t or,", number=1)
+    repeated = chunk("information; or,", number=2)
+
+    assert generation.select_chunks([first, repeated], [HOLIDAYS]) == [first]
+
+
+def test_short_chunk_with_new_words_is_kept() -> None:
+    first = chunk("a b c d", number=1)
+    last = chunk("c d e", number=2)  # starts in the overlap, ends with a new word
+    partial_word = chunk("d", number=3)  # "c d e" ends with "e", not " d"
+
+    assert generation.select_chunks([first, last, partial_word], [HOLIDAYS]) == [
+        first,
+        last,
+        partial_word,
+    ]
+
+
+def test_select_chunks_keeps_only_the_requested_sources() -> None:
+    holidays, leave = chunk("x", HOLIDAYS), chunk("y", LEAVE)
+
+    assert generation.select_chunks([holidays, leave], [LEAVE]) == [leave]
+
+
+def test_unknown_source_is_refused() -> None:
+    with pytest.raises(ValueError, match="typo.pdf"):
+        generation.select_chunks([chunk("x")], [HOLIDAYS, "typo.pdf"])
+
+
+def test_same_text_on_two_pages_is_refused() -> None:
+    with pytest.raises(ValueError, match="one page"):
+        generation.page_index([chunk("same", page=1), chunk("same", page=2)])
+
+
+def test_knowledge_graph_has_one_chunk_node_per_chunk() -> None:
+    graph = generation.knowledge_graph([chunk("x"), chunk("y", LEAVE, 4)])
+
+    assert [node.type for node in graph.nodes] == [NodeType.CHUNK] * 2
+    assert graph.nodes[1].properties == {  # pyright: ignore[reportUnknownMemberType]  # Ragas types it as a bare dict
+        "page_content": "y",
+        "document_metadata": {"source": LEAVE, "page": 4},
+    }
+
+
+# --- mapping questions back to pages --------------------------------------------
+
+PAGES = {
+    "holiday text": PageRef(source=HOLIDAYS, page=1),
+    "leave text": PageRef(source=LEAVE, page=3),
+}
+
+
+def test_multi_hop_contexts_map_to_their_pages() -> None:
+    contexts = ["<1-hop>\n\nholiday text", "<2-hop>\n\nleave text", "holiday text"]
+
+    assert generation.relevant_pages(contexts, PAGES) == (
+        PageRef(source=HOLIDAYS, page=1),
+        PageRef(source=LEAVE, page=3),
+    )
+
+
+def test_unknown_context_is_refused() -> None:
+    with pytest.raises(ValueError, match="not in the chunks"):
+        generation.relevant_pages(["invented text"], PAGES)
+
+
+def test_question_types_cover_ragas_default_synthesizers() -> None:
+    llm = clients.generator_llm(
+        UsageTracker(PRICES, budget_usd=Decimal("1")),
+        use_cache=False,
+        api_key="test-key-not-real",
+        async_transport=FakeOpenAI().transport(),
+    )
+
+    # Ragas returns BaseSynthesizer without its type parameter; only .name is used.
+    distribution = default_query_distribution(llm)  # pyright: ignore[reportUnknownVariableType]
+    names = {synthesizer.name for synthesizer, _ in distribution}  # pyright: ignore[reportUnknownVariableType]
+
+    assert names == set(generation.QUESTION_TYPES)
+
+
+def generated(
+    question: str | None, reference: str | None, contexts: list[str], synthesizer: str
+) -> testset_schema.TestsetSample:
+    return testset_schema.TestsetSample(
+        eval_sample=SingleTurnSample(
+            user_input=question, reference=reference, reference_contexts=contexts
+        ),
+        synthesizer_name=synthesizer,
+    )
+
+
+def generated_testset() -> testset_schema.Testset:
+    return testset_schema.Testset(
+        samples=[
+            generated("How many holidays?", "Ten.", ["holiday text"], SINGLE_HOP),
+            generated(
+                "Leave and holidays?",
+                "Both apply.",
+                ["<1-hop>\n\nleave text", "<2-hop>\n\nholiday text"],
+                MULTI_HOP,
+            ),
+            generated("Made up?", "No.", ["invented text"], SINGLE_HOP),
+            generated("No answer?", None, ["holiday text"], SINGLE_HOP),
+        ]
+    )
+
+
+def test_candidates_are_labelled_and_bad_samples_kept_aside() -> None:
+    accepted, rejected = generation.candidates_from(generated_testset(), PAGES)
+
+    assert [(s.id, s.question_type) for s in accepted] == [
+        ("ragas-001", QuestionType.SINGLE_HOP),
+        ("ragas-002", QuestionType.MULTI_HOP),
+    ]
+    assert accepted[1].relevant_pages == (PAGES["leave text"], PAGES["holiday text"])
+    assert {s.provenance for s in accepted} == {"ragas"}
+    assert [row["number"] for row in rejected] == [3, 4]
+    assert "not in the chunks" in str(rejected[0]["error"])
+    assert "reference_answer" in str(rejected[1]["error"])
+
+
+def test_saved_candidates_load_as_a_dataset(tmp_path: Path) -> None:
+    accepted, rejected = generation.candidates_from(generated_testset(), PAGES)
+    result = generation.GenerationResult(
+        graph=KnowledgeGraph(),
+        generated=4,
+        candidates=accepted,
+        rejected=rejected,
+        graph_usage=NO_USAGE,
+        question_usage=NO_USAGE,
+    )
+
+    paths = pilot.save_generation(result, tmp_path, "run")
+
+    assert [path.name for path in paths] == ["run.jsonl", "run.rejected.jsonl"]
+    assert load_dataset(paths[0]) == accepted
+    with pytest.raises(FileExistsError):  # an earlier run is never overwritten
+        pilot.save_generation(result, tmp_path, "run")
+
+
+# --- the run ----------------------------------------------------------------------
+
+USAGE_BODY = {"usage": {"prompt_tokens": 1000, "completion_tokens": 100}}
+
+
+def test_graph_and_questions_are_metered_separately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracker = UsageTracker(PRICES, budget_usd=Decimal("1"))
+
+    def enrich(*args: object) -> None:
+        tracker.record(GENERATOR_MODEL, USAGE_BODY)
+        tracker.record(GENERATOR_MODEL, USAGE_BODY)
+
+    def generate(*args: object) -> testset_schema.Testset:
+        tracker.record(GENERATOR_MODEL, USAGE_BODY)
+        return generated_testset()
+
+    monkeypatch.setattr(generation, "enrich", enrich)
+    monkeypatch.setattr(generation, "generate_testset", generate)
+    chunks = [chunk("holiday text"), chunk("leave text", LEAVE, 3)]
+
+    result = generation.run_generation(chunks, None, None, tracker, size=4)  # pyright: ignore[reportArgumentType]  # models unused: the paid steps are replaced
+
+    # gpt-6.1-terra: 1000 x $1.00 + 100 x $5.00 per 1M = $0.0015 per call
+    assert result.graph_usage.requests == 2
+    assert result.graph_usage.cost_usd == Decimal("0.003")
+    assert result.question_usage is not None
+    assert result.question_usage.requests == 1
+    assert result.question_usage.cost_usd == Decimal("0.0015")
+    assert (result.generated, len(result.candidates)) == (4, 2)
+    assert pilot.generation_report(result, len(chunks))[:2] == [
+        "knowledge graph: 2 chunks, 2 requests, $0.003, $0.0015 per chunk",
+        f"  {GENERATOR_MODEL}: 2000 input (0 cached), 200 output tokens",
+    ]
+
+
+def test_graph_only_stops_before_the_questions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracker = UsageTracker(PRICES, budget_usd=Decimal("1"))
+
+    def enrich(*args: object) -> None:
+        tracker.record(EMBEDDING_MODEL, {"usage": {"prompt_tokens": 50}})
+
+    def must_not_run(*args: object) -> None:
+        pytest.fail("--graph-only must not generate questions")
+
+    monkeypatch.setattr(generation, "enrich", enrich)
+    monkeypatch.setattr(generation, "generate_testset", must_not_run)
+    chunks = [chunk("holiday text")]
+
+    result = generation.run_generation(chunks, None, None, tracker, 4, graph_only=True)  # pyright: ignore[reportArgumentType]  # models unused: the paid steps are replaced
+
+    assert result.question_usage is None
+    assert (result.generated, result.candidates, result.rejected) == (0, [], [])
+    # A cache-hit check reads this: the graph phase used only the embeddings.
+    assert set(result.graph_usage.usage_by_model) == {EMBEDDING_MODEL}
+    assert pilot.generation_report(result, len(chunks))[-1] == (
+        "questions: skipped (--graph-only)"
+    )
+
+
+def test_phase_metrics_show_tokens_per_model() -> None:
+    tracker = UsageTracker(PRICES, budget_usd=Decimal("1"))
+    start = tracker.snapshot()
+    tracker.record(GENERATOR_MODEL, USAGE_BODY)
+
+    metrics = pilot.phase_metrics("graph", tracker.since(start), count=2)
+
+    assert metrics == {
+        "graph.requests": 1,
+        "graph.cost_usd": 0.0015,
+        "graph.cost_per_item_usd": 0.00075,
+        f"graph.{GENERATOR_MODEL}.input_tokens": 1000,
+        f"graph.{GENERATOR_MODEL}.cached_input_tokens": 0,
+        f"graph.{GENERATOR_MODEL}.output_tokens": 100,
+    }
+
+
+def test_ambiguous_chunks_stop_the_run_before_anything_is_paid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def must_not_run(*args: object) -> None:
+        pytest.fail("the graph must not be built from ambiguous chunks")
+
+    monkeypatch.setattr(generation, "enrich", must_not_run)
+    chunks = [chunk("same", page=1), chunk("same", page=2)]
+
+    with pytest.raises(ValueError, match="one page"):
+        generation.run_generation(
+            chunks,
+            None,  # pyright: ignore[reportArgumentType]  # never reached
+            None,  # pyright: ignore[reportArgumentType]  # never reached
+            UsageTracker(PRICES, budget_usd=Decimal("1")),
+            size=1,
+        )

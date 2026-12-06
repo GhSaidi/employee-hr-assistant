@@ -20,6 +20,8 @@ evals/mlflow-server.log
 mlruns/
 # Ragas' cache of paid model responses (one folder per model and settings fingerprint)
 evals/.ragas_cache/
+# tiktoken's encoding files, downloaded on first use and checked against pinned hashes
+evals/.tiktoken_cache/
 
 # Build artifacts
 dist/
