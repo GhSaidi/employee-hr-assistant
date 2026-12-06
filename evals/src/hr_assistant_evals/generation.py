@@ -33,7 +33,11 @@ from ragas.testset.synthesizers.single_hop.specific import (
     SingleHopSpecificQuerySynthesizer,
 )
 from ragas.testset.synthesizers.testset_schema import Testset
-from ragas.testset.transforms import apply_transforms, default_transforms_for_prechunked
+from ragas.testset.transforms import (
+    Transforms,
+    apply_transforms,
+    default_transforms_for_prechunked,
+)
 from ragas.tokenizers import get_default_tokenizer
 
 from .clients import ragas_run_config
@@ -169,6 +173,15 @@ def knowledge_graph(chunks: Sequence[Chunk]) -> KnowledgeGraph:
     )
 
 
+def graph_transforms(llm: BaseRagasLLM, embeddings: BaseRagasEmbeddings) -> Transforms:
+    """Ragas' steps for pre-chunked text. Building them is free and offline.
+
+    Some steps import libraries only when they're built (e.g. rapidfuzz, which Ragas
+    0.4.3 lists only as an optional extra), so a test builds them for real.
+    """
+    return default_transforms_for_prechunked(llm, embeddings)
+
+
 def enrich(
     graph: KnowledgeGraph,
     llm: BaseRagasLLM,
@@ -176,9 +189,7 @@ def enrich(
     run_config: RunConfig,
 ) -> None:
     """Add summaries, themes, entities and the links between chunks (in place)."""
-    apply_transforms(
-        graph, default_transforms_for_prechunked(llm, embeddings), run_config
-    )
+    apply_transforms(graph, graph_transforms(llm, embeddings), run_config)
 
 
 def generate_testset(

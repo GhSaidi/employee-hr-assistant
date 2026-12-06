@@ -132,6 +132,28 @@ def test_same_text_on_two_pages_is_refused() -> None:
         generation.page_index([chunk("same", page=1), chunk("same", page=2)])
 
 
+def test_real_graph_steps_build_offline() -> None:
+    # Building Ragas' steps imports what they need (rapidfuzz was missing once and
+    # only showed up in a paid run); building them sends nothing.
+    fake = FakeOpenAI()
+    usage = UsageTracker(PRICES, budget_usd=Decimal("1"))
+    llm = clients.generator_llm(
+        usage,
+        use_cache=False,
+        api_key="test-key-not-real",
+        async_transport=fake.transport(),
+    )
+    embeddings = clients.generator_embeddings(
+        usage, api_key="test-key-not-real", transport=fake.transport()
+    )
+
+    steps = generation.graph_transforms(llm, embeddings)
+
+    assert isinstance(steps, list)
+    assert len(steps) == 4  # summary, filter, 3 extractors in parallel, 2 link builders
+    assert fake.requests == []
+
+
 def test_knowledge_graph_has_one_chunk_node_per_chunk() -> None:
     graph = generation.knowledge_graph([chunk("x"), chunk("y", LEAVE, 4)])
 

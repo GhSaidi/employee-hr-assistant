@@ -17,6 +17,7 @@ dependencies = [
     "pydantic>=2.14.2,<3",
     "langchain-community<0.4.2",   # Ragas 0.4.3 imports chat_models.vertexai, removed in 0.4.2; Ragas sets no bound itself
     "httpx2>=2.7.0,<3",            # imported directly: the HTTP library openai 3.x is built on (same range as openai)
+    "rapidfuzz>=3.14.7,<4",        # Ragas 0.4.3's default prechunked transforms need it, but Ragas lists it only in its "all" extra
 ]
 
 [dependency-groups]
