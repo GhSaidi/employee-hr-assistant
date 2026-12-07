@@ -175,6 +175,10 @@ def test_generate_answer_sends_numbered_passages_and_prompt_guard() -> None:
         "[2] Source: leave.pdf, page 7\nSecond chunk.\n\n"
         "Question: How many vacation days?"
     )
+    # One passage alone is the same block (the evaluations show it to their judge).
+    assert direct.format_passage(2, passages[1]) == (
+        "[2] Source: leave.pdf, page 7\nSecond chunk."
+    )
 
 
 def test_generate_answer_returns_text_and_token_usage() -> None:

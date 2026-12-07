@@ -257,11 +257,18 @@ def search(
     ]
 
 
+def format_passage(number: int, passage: RetrievedPassage) -> str:
+    """One passage as the model sees it, numbered so the model can cite it."""
+    return (
+        f"[{number}] Source: {passage.metadata['source']}, "
+        f"page {passage.metadata['page']}\n{passage.text}"
+    )
+
+
 def format_passages(passages: list[RetrievedPassage]) -> str:
     """Number the passages [1], [2], ... so the model can cite them."""
     return "\n\n".join(
-        f"[{number}] Source: {passage.metadata['source']}, "
-        f"page {passage.metadata['page']}\n{passage.text}"
+        format_passage(number, passage)
         for number, passage in enumerate(passages, start=1)
     )
 
