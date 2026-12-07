@@ -14,7 +14,10 @@ with RAGAS_MAX_WORKERS = 4 parallel requests the overshoot stays under about $0.
 """
 
 import json
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, cast
@@ -25,6 +28,26 @@ import httpx2 as httpx
 from openai import OpenAIError
 
 from .settings import Price
+
+# Key under which the request hook stores when a request was sent (httpx's request
+# extensions: a dict that travels with the request to its response).
+_SENT_AT = "hr_assistant_evals.sent_at"
+
+# What the current work is (e.g. a metric's name), so usage can be added up per
+# label as well as per model. asyncio copies the context into each task it creates,
+# so a label set inside a task covers that task's requests only, even when several
+# tasks run at once. httpx runs the response hook in the caller's context.
+usage_label: ContextVar[str | None] = ContextVar("usage_label", default=None)
+
+
+@contextmanager
+def labelled(label: str) -> Generator[None]:
+    """Count the requests made inside this block under `label` too."""
+    token = usage_label.set(label)
+    try:
+        yield
+    finally:
+        usage_label.reset(token)
 
 
 class BudgetExceededError(OpenAIError):
@@ -37,21 +60,46 @@ class BudgetExceededError(OpenAIError):
 
 
 def find_cause[E: BaseException](error: BaseException, kind: type[E]) -> E | None:
-    """Find an error of `kind` in `error` or the chain of errors that caused it.
+    """Find an error of `kind` in `error`, the errors that caused it, or its group.
 
     Libraries re-raise errors inside their own types: through instructor (the
     judge), a budget refusal arrives as InstructorRetryException, with our
     BudgetExceededError as its cause (checked 2026-12-05). Checking the type alone
-    would miss it.
+    would miss it. An asyncio.TaskGroup reports its tasks' errors as an
+    ExceptionGroup, so the errors inside a group are searched too.
     """
     seen: set[int] = set()  # guards against a chain that loops back on itself
-    current: BaseException | None = error
-    while current is not None and id(current) not in seen:
+    pending: list[BaseException] = [error]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
         if isinstance(current, kind):
             return current
-        seen.add(id(current))
-        current = current.__cause__ or current.__context__
+        if isinstance(current, BaseExceptionGroup):
+            # isinstance leaves the group's type parameter open; its members are
+            # exceptions by definition.
+            group = cast(BaseExceptionGroup[BaseException], current)
+            pending.extend(group.exceptions)
+        cause = current.__cause__ or current.__context__
+        if cause is not None:
+            pending.append(cause)
     return None
+
+
+@dataclass(frozen=True)
+class RequestTiming:
+    """How long one request took, from sending it to having read the whole answer.
+
+    Measured in the HTTP hooks, inside the OpenAI SDK: MLflow's trace write happens
+    after the SDK returns, so it is not included (a timer around the call would
+    include it, because traces are written synchronously; see __init__.py).
+    """
+
+    model: str
+    seconds: float
+    status: int
 
 
 @dataclass(frozen=True)
@@ -118,11 +166,39 @@ def cost_usd(usage: Usage, price: Price) -> Decimal:
 
 
 class UsageTracker:
-    def __init__(self, prices: Mapping[str, Price], budget_usd: Decimal) -> None:
+    def __init__(
+        self,
+        prices: Mapping[str, Price],
+        budget_usd: Decimal,
+        clock: Callable[[], float] = time.perf_counter,  # tests pass a fake clock
+    ) -> None:
         self.prices = prices
         self.budget_usd = budget_usd
+        self.clock = clock
         self.usage_by_model: dict[str, Usage] = {}
         self.requests = 0
+        self.timings: list[RequestTiming] = []  # every answered request, in order
+        # Usage and request counts of labelled work (see usage_label), per model.
+        self.usage_by_label: dict[str, dict[str, Usage]] = {}
+        self.requests_by_label: dict[str, int] = {}
+
+    def label_cost(self, label: str) -> Decimal:
+        """Exact cost of the requests made under `label`."""
+        return sum(
+            (
+                cost_usd(usage, self.prices[model])
+                for model, usage in self.usage_by_label.get(label, {}).items()
+            ),
+            Decimal(0),
+        )
+
+    def seconds_since(self, start: int) -> float:
+        """Total request time of the timings recorded after the first `start` ones.
+
+        For a step whose requests run one after another (the app's answer step), this
+        is the time spent waiting for OpenAI, retries included.
+        """
+        return sum(timing.seconds for timing in self.timings[start:])
 
     def cost_of(self, model: str) -> Decimal:
         return cost_usd(self.usage_by_model.get(model, Usage()), self.prices[model])
@@ -153,6 +229,11 @@ class UsageTracker:
         usage = parse_usage(body)
         self.usage_by_model[model] = self.usage_by_model.get(model, Usage()) + usage
         self.requests += 1
+        label = usage_label.get()
+        if label is not None:
+            per_model = self.usage_by_label.setdefault(label, {})
+            per_model[model] = per_model.get(model, Usage()) + usage
+            self.requests_by_label[label] = self.requests_by_label.get(label, 0) + 1
 
     def snapshot(self) -> Snapshot:
         return Snapshot(dict(self.usage_by_model), self.requests)  # a copy
@@ -214,17 +295,29 @@ class UsageTracker:
 
     def _on_request(self, request: httpx.Request) -> None:
         self.check_request(self._model_of(request))
+        # Only requests that passed the checks are timed: refused ones aren't sent.
+        request.extensions[_SENT_AT] = self.clock()
 
     def _record_response(self, response: httpx.Response) -> None:
+        request = response.request
+        sent_at = request.extensions.get(_SENT_AT)
+        if isinstance(sent_at, float):
+            self.timings.append(
+                RequestTiming(
+                    self._model_of(request),
+                    self.clock() - sent_at,
+                    response.status_code,
+                )
+            )
         if response.is_success:
-            self.record(self._model_of(response.request), response.json())
+            self.record(self._model_of(request), response.json())
 
     def _on_response(self, response: httpx.Response) -> None:
         response.read()
         self._record_response(response)
 
     async def _on_request_async(self, request: httpx.Request) -> None:
-        self.check_request(self._model_of(request))
+        self._on_request(request)
 
     async def _on_response_async(self, response: httpx.Response) -> None:
         await response.aread()

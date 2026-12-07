@@ -17,7 +17,13 @@ from pathlib import Path
 import dotenv
 import httpx2 as httpx  # the HTTP library openai 3.x is built on (see usage.py)
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
-from openai import AsyncOpenAI, OpenAIError, RateLimitError
+from openai import (
+    AsyncOpenAI,
+    AuthenticationError,
+    OpenAI,
+    OpenAIError,
+    RateLimitError,
+)
 from pydantic import SecretStr
 from ragas.cache import DiskCacheBackend
 
@@ -37,13 +43,14 @@ from .settings import (
     EVALS_ENV_FILE,
     GENERATOR_MODEL,
     JUDGE_MODEL,
+    JUDGE_PARSE_RETRIES,
     MAX_COMPLETION_TOKENS,
     RAGAS_CACHE_DIR,
     RAGAS_MAX_ATTEMPTS,
     RAGAS_MAX_WAIT_S,
     RAGAS_MAX_WORKERS,
 )
-from .usage import UsageTracker
+from .usage import UsageTracker, find_cause
 
 REQUEST_TIMEOUT_S = 120  # reasoning models can think for a while
 
@@ -167,10 +174,45 @@ def judge_llm(
     llm = llm_factory(JUDGE_MODEL, client=client, cache=cache)
     if not isinstance(llm, InstructorLLM):
         raise TypeError(f"Unexpected Ragas LLM type: {type(llm).__name__}")
-    # Replace Ragas' defaults entirely (see JUDGE_REQUEST_SETTINGS); a copy, so
-    # nothing Ragas does to its dict can change the constant.
-    llm.model_args = dict(JUDGE_REQUEST_SETTINGS)
+    # Replace Ragas' defaults entirely (see JUDGE_REQUEST_SETTINGS); a new dict, so
+    # nothing Ragas does to it can change the constant. Ragas passes model_args as
+    # keyword arguments to instructor's create(), which takes max_retries itself
+    # and doesn't send it to OpenAI. It is not part of the cache fingerprint: it
+    # changes how often a failed call is repeated, not what an answer says.
+    llm.model_args = {**JUDGE_REQUEST_SETTINGS, "max_retries": JUDGE_PARSE_RETRIES}
     return llm
+
+
+def app_client(
+    tracker: UsageTracker,
+    *,
+    api_key: str,
+    transport: httpx.BaseTransport | None = None,
+) -> OpenAI:
+    """The client the app's own answer step runs with inside the evaluations.
+
+    The app's functions take their client as an argument, so the evaluations hand
+    them this metered one with the evals' key, never the app's get_openai_client().
+    Sync, like the app's.
+    """
+    return OpenAI(
+        api_key=api_key,
+        http_client=tracker.http_client(REQUEST_TIMEOUT_S, transport),
+    )
+
+
+AUTHENTICATION_FAILED = (
+    f"failed: authentication failed (check {EVALS_API_KEY_VARIABLE} "
+    "and its permissions)"
+)
+
+
+def failure_text(error: Exception) -> str:
+    """A short description of a failed call, safe to print and to log."""
+    if find_cause(error, AuthenticationError) is not None:
+        # Generic on purpose: OpenAI's message may quote part of the key.
+        return AUTHENTICATION_FAILED
+    return f"failed: {type(error).__name__}: {error}"[:500]
 
 
 def judge_embeddings(

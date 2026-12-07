@@ -1,6 +1,7 @@
 """Schema of one evaluation question, and loading of a JSONL dataset."""
 
 import json
+from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Self
@@ -35,7 +36,9 @@ class EvalSample(BaseModel, frozen=True):
     question_type: QuestionType
     reference_answer: str | None = None
     relevant_pages: tuple[PageRef, ...] = ()
-    provenance: str = Field(min_length=1)  # e.g. "ragas", "claude", "ragas+edited"
+    # Who wrote it, plus the model: e.g. "ragas/gpt-6.1-terra", "claude/claude-opus-5-5",
+    # "+edited" when changed by hand. (The first pilot candidates say just "ragas".)
+    provenance: str = Field(min_length=1)
 
     @property
     def answerable(self) -> bool:
@@ -70,5 +73,22 @@ def load_dataset(path: Path) -> list[EvalSample]:
                     f"{path.name}, line {line_number}: duplicate id {sample.id!r}"
                 )
             seen_ids.add(sample.id)
+            samples.append(sample)
+    return samples
+
+
+def load_datasets(paths: Sequence[Path]) -> list[EvalSample]:
+    """Load several JSONL files as one dataset; ids must be unique across all of them."""
+    if not paths:
+        raise ValueError("No dataset file given.")
+    samples: list[EvalSample] = []
+    file_of: dict[str, str] = {}
+    for path in paths:
+        for sample in load_dataset(path):
+            if sample.id in file_of:
+                raise ValueError(
+                    f"duplicate id {sample.id!r} in {file_of[sample.id]} and {path.name}"
+                )
+            file_of[sample.id] = path.name
             samples.append(sample)
     return samples

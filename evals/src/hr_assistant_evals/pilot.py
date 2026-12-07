@@ -10,6 +10,8 @@ Commands:
               and records what each call costs (well under $0.05 in total).
     generate  candidate questions from a few PDFs (--budget required), to measure
               the cost per chunk and per question; writes evals/datasets/candidates/.
+    judge     the app answers the questions of --dataset files, then the judge
+              scores them (--budget required); to measure the cost per question.
     ui        runs the local MLflow server to browse results, until Ctrl+C.
 
 Each run starts its own local MLflow server (127.0.0.1 only) and stops it at the end.
@@ -20,24 +22,31 @@ import asyncio
 import json
 import sys
 import tempfile
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+import chromadb
 import mlflow
+from employee_hr_assistant.rag import direct
 from langchain_core.prompt_values import StringPromptValue
-from openai import AuthenticationError
+from mlflow.entities import AssessmentError, AssessmentSource
 from pydantic import BaseModel
 
 from .clients import (
+    AUTHENTICATION_FAILED,
     MissingApiKeyError,
+    app_client,
     evals_api_key,
+    failure_text,
     generator_embeddings,
     generator_llm,
     judge_embeddings,
     judge_llm,
 )
+from .dataset import EvalSample, load_datasets
 from .generation import (
     Chunk,
     GenerationResult,
@@ -46,14 +55,30 @@ from .generation import (
     run_generation,
     select_chunks,
 )
+from .judging import (
+    AppAnswer,
+    MetricCost,
+    QuestionResult,
+    answer_sample,
+    judge_jobs,
+    judge_metrics,
+    metric_costs,
+    question_rows,
+    run_jobs,
+    summarize,
+)
 from .run_context import IdentityError, require_identity
 from .settings import (
+    APP_MODEL,
+    APP_TOP_K,
     CANDIDATES_DIR,
     EMBEDDING_MODEL,
-    EVALS_API_KEY_VARIABLE,
     GENERATOR_MODEL,
     JUDGE_MODEL,
+    JUDGE_PARSE_RETRIES,
+    LATENCY_LABEL,
     MAX_COMPLETION_TOKENS,
+    METRIC_DEPTH,
     MLFLOW_UI_PORT,
     PILOT_SOURCES,
     PILOT_TESTSET_SIZE,
@@ -64,22 +89,22 @@ from .settings import (
 from .tracking import mlflow_server, start_tracking
 from .usage import BudgetExceededError, PhaseUsage, UsageTracker, find_cause
 
-AUTHENTICATION_FAILED = f"failed: authentication failed (check {EVALS_API_KEY_VARIABLE} and its permissions)"
+__all__ = ["AUTHENTICATION_FAILED"]  # re-exported: what a failed authentication prints
+
+# Smallest output cap the Responses API accepts; the app check needs a word.
+APP_CHECK_MAX_OUTPUT_TOKENS = 16
 
 
 class _Ping(BaseModel):
     ok: bool
 
 
-def _failure(error: Exception) -> str:
-    if find_cause(error, AuthenticationError) is not None:
-        # Generic on purpose: OpenAI's message may quote part of the key.
-        return AUTHENTICATION_FAILED
-    return f"failed: {type(error).__name__}: {error}"[:500]
-
-
 async def run_check(tracker: UsageTracker, api_key: str) -> dict[str, str]:
-    """One call per model; returns 'ok' or the error per model. Never cached."""
+    """One call per model; returns 'ok' or the error per model. Never cached.
+
+    The app model is called like the app calls it (Responses API, sync client), so
+    the check also confirms the evals' key may use the Responses API.
+    """
     checks: dict[str, Callable[[], Awaitable[object]]] = {
         JUDGE_MODEL: lambda: judge_llm(
             tracker, use_cache=False, api_key=api_key
@@ -89,6 +114,13 @@ async def run_check(tracker: UsageTracker, api_key: str) -> dict[str, str]:
         ).agenerate_text(StringPromptValue(text="Reply with the single word: ok")),
         EMBEDDING_MODEL: lambda: judge_embeddings(tracker, api_key=api_key).aembed_text(
             "ok"
+        ),
+        APP_MODEL: lambda: asyncio.to_thread(
+            app_client(tracker, api_key=api_key).responses.create,
+            model=APP_MODEL,
+            input="Reply with the single word: ok",
+            max_output_tokens=APP_CHECK_MAX_OUTPUT_TOKENS,
+            store=False,
         ),
     }
     results: dict[str, str] = {}
@@ -103,7 +135,9 @@ async def run_check(tracker: UsageTracker, api_key: str) -> dict[str, str]:
             if budget is not None:
                 # Wrapped by a library: raise our error, with the wrapper as cause.
                 raise BudgetExceededError(str(budget)) from error
-            results[model] = _failure(error)  # report every model, even if one fails
+            results[model] = failure_text(
+                error
+            )  # report every model, even if one fails
     return results
 
 
@@ -321,6 +355,201 @@ def generate(args: argparse.Namespace, api_key: str) -> int:
     return 0
 
 
+@dataclass(frozen=True)
+class JudgedRun:
+    results: list[QuestionResult]
+    trace_ids: dict[str, str]  # each question's MLflow trace (the app's answer step)
+    answer_usage: PhaseUsage
+    judge_usage: PhaseUsage
+
+
+def run_judged(
+    tracker: UsageTracker,
+    api_key: str,
+    samples: Sequence[EvalSample],
+    collection: chromadb.Collection,
+) -> JudgedRun:
+    """Phase 1, the app answers every question; phase 2, the judge scores them.
+
+    Each question's answer step runs inside its own trace, so the app's OpenAI calls
+    appear under it and its scores can be attached to it afterwards.
+    """
+    client = app_client(tracker, api_key=api_key)
+    llm = judge_llm(tracker, api_key=api_key)
+    metrics = judge_metrics(llm, judge_embeddings(tracker, api_key=api_key))
+
+    start = tracker.snapshot()
+    answers: list[AppAnswer] = []
+    trace_ids: dict[str, str] = {}
+    for sample in samples:
+        with mlflow.start_span(name=f"question {sample.id}") as span:
+            span.set_inputs({"id": sample.id, "question": sample.question})
+            answer = answer_sample(sample, collection, client, tracker)
+            span.set_outputs({"answer": answer.raw_answer})
+        trace_ids[sample.id] = span.trace_id
+        answers.append(answer)
+    answer_usage = tracker.since(start)
+
+    start = tracker.snapshot()
+    outcomes = asyncio.run(
+        run_jobs(judge_jobs(answers, metrics, llm), RAGAS_MAX_WORKERS)
+    )
+    judge_usage = tracker.since(start)
+
+    results = [QuestionResult(a, outcomes.get(a.sample.id, {})) for a in answers]
+    return JudgedRun(results, trace_ids, answer_usage, judge_usage)
+
+
+JUDGE_SOURCE = AssessmentSource(source_type="LLM_JUDGE", source_id=JUDGE_MODEL)
+CODE_SOURCE = AssessmentSource(source_type="CODE", source_id="hr_assistant_evals")
+
+
+def log_question_feedback(trace_id: str, result: QuestionResult) -> None:
+    """Attach a question's scores (and its reference answer) to its trace."""
+    for name, outcome in result.outcomes.items():
+        if outcome.error is not None:
+            mlflow.log_feedback(
+                trace_id=trace_id,
+                name=name,
+                error=AssessmentError(
+                    error_code="METRIC_ERROR", error_message=outcome.error
+                ),
+                source=JUDGE_SOURCE,
+            )
+        elif outcome.value is not None:  # undefined (NaN) values are left out
+            mlflow.log_feedback(
+                trace_id=trace_id,
+                name=name,
+                value=outcome.value,
+                rationale=outcome.reason,
+                source=JUDGE_SOURCE,
+            )
+    deterministic = {
+        f"recall@{APP_TOP_K}": result.retrieval().get(f"recall@{APP_TOP_K}"),
+        "citation_validity": result.citation_validity(),
+    }
+    for name, value in deterministic.items():
+        if value is not None:
+            mlflow.log_feedback(
+                trace_id=trace_id, name=name, value=value, source=CODE_SOURCE
+            )
+    reference = result.answer.sample.reference_answer
+    if reference is not None:
+        mlflow.log_expectation(
+            trace_id=trace_id, name="expected_response", value=reference
+        )
+
+
+def metric_cost_metrics(costs: Mapping[str, MetricCost]) -> dict[str, float]:
+    """Per metric: requests, cost, cost per question it ran on, tokens per model."""
+    metrics: dict[str, float] = {}
+    for name, cost in costs.items():
+        prefix = f"judge.{name}"
+        metrics[f"{prefix}.questions"] = cost.questions
+        metrics[f"{prefix}.requests"] = cost.requests
+        metrics[f"{prefix}.cost_usd"] = float(cost.cost_usd)
+        if (per_question := cost.cost_per_question_usd) is not None:
+            metrics[f"{prefix}.cost_per_question_usd"] = float(per_question)
+        for model, usage in cost.usage_by_model.items():
+            metrics[f"{prefix}.{model}.input_tokens"] = usage.input_tokens
+            metrics[f"{prefix}.{model}.cached_input_tokens"] = usage.cached_input_tokens
+            metrics[f"{prefix}.{model}.output_tokens"] = usage.output_tokens
+    return metrics
+
+
+def judge_report(
+    run: JudgedRun, summary: Mapping[str, float], costs: Mapping[str, MetricCost]
+) -> list[str]:
+    """The run's results for the terminal (exact costs; scores rounded for reading)."""
+    questions = len(run.results)
+    lines = [f"questions: {questions}"]
+    for name, phase in (("answer", run.answer_usage), ("judge", run.judge_usage)):
+        per_question = (
+            f", ${phase.cost_usd / questions:f} per question" if questions else ""
+        )
+        lines.append(
+            f"{name} phase: {phase.requests} requests, ${phase.cost_usd:f}{per_question}"
+        )
+    for name, cost in costs.items():
+        per_question = cost.cost_per_question_usd
+        lines.append(
+            f"  {name}: {cost.questions} questions, {cost.requests} requests, "
+            f"${cost.cost_usd:f}"
+            + (f", ${per_question:f} per question" if per_question is not None else "")
+        )
+    for key in sorted(summary):
+        if key.startswith("latency."):
+            continue
+        lines.append(f"  {key}: {summary[key]:.4g}")
+    lines.append(f"latency ({LATENCY_LABEL}):")
+    for step in ("embed", "search", "generate", "total"):
+        median, p95 = (summary.get(f"latency.{step}.{q}_s") for q in ("median", "p95"))
+        if median is not None and p95 is not None:
+            lines.append(f"  {step}: median {median:.3f} s, p95 {p95:.3f} s")
+    return lines
+
+
+def judge(args: argparse.Namespace, api_key: str) -> int:
+    # Free steps that can fail come first, before any paid request.
+    samples = load_datasets(args.dataset)
+    collection = direct.get_indexed_collection()  # refuses a missing or stale index
+    tracker = UsageTracker(PRICES, budget_usd=args.budget)
+    with mlflow_server() as server:
+        start_tracking(server.uri)  # before any client exists, so calls are traced
+        with mlflow.start_run(run_name="pilot-judge"):
+            mlflow.log_params(
+                {
+                    "app_model": APP_MODEL,
+                    "judge_model": JUDGE_MODEL,
+                    "embedding_model": EMBEDDING_MODEL,
+                    "max_completion_tokens": MAX_COMPLETION_TOKENS,
+                    "judge_parse_retries": JUDGE_PARSE_RETRIES,
+                    "ragas_max_workers": RAGAS_MAX_WORKERS,
+                    "app_top_k": APP_TOP_K,
+                    "metric_depth": METRIC_DEPTH,
+                    "budget_usd": str(args.budget),
+                    "datasets": ", ".join(path.name for path in args.dataset),
+                    "questions": len(samples),
+                    "latency_note": LATENCY_LABEL,
+                }
+            )
+            try:
+                run = run_judged(tracker, api_key, samples, collection)
+            except Exception as error:
+                mlflow.log_metrics(tracker.summary())  # what was spent before stopping
+                budget = find_cause(error, BudgetExceededError)
+                if budget is None:
+                    raise
+                print(f"stopped: {budget}", file=sys.stderr)
+                for line in tracker.report_lines():
+                    print(f"  {line}")
+                return 1
+            summary = summarize(run.results)
+            mlflow.log_metrics(tracker.summary())
+            mlflow.log_metrics(phase_metrics("answer", run.answer_usage, len(samples)))
+            mlflow.log_metrics(phase_metrics("judge", run.judge_usage, len(samples)))
+            costs = metric_costs(tracker, run.results)
+            mlflow.log_metrics(metric_cost_metrics(costs))
+            mlflow.log_metrics(summary)
+            mlflow.log_table(question_rows(run.results), artifact_file="questions.json")
+            for result in run.results:
+                log_question_feedback(run.trace_ids[result.answer.sample.id], result)
+
+    for line in judge_report(run, summary, costs):
+        print(line)
+    print("Usage (exact; also logged in MLflow):")
+    for line in tracker.report_lines():
+        print(f"  {line}")
+    failed = sum(
+        outcome.error is not None
+        for result in run.results
+        for outcome in result.outcomes.values()
+    )
+    if failed:
+        print(f"{failed} metric calls failed; see the errors column in questions.json")
+    return 1 if failed else 0
+
+
 def serve_ui(port: int) -> int:
     with mlflow_server(port=port) as server:
         print(f"MLflow UI: {server.uri}  (Ctrl+C to stop)")
@@ -351,6 +580,15 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         help=f"PDF file name, repeatable (default: {', '.join(PILOT_SOURCES)})",
     )
+    jud = commands.add_parser("judge", help="the app answers, the judge scores")
+    jud.add_argument("--budget", type=budget_usd, required=True, help="USD")
+    jud.add_argument(
+        "--dataset",
+        type=Path,
+        action="append",
+        required=True,
+        help="JSONL dataset file, repeatable (ids must be unique across files)",
+    )
     ui = commands.add_parser("ui", help="browse results in the MLflow UI")
     ui.add_argument("--port", type=int, default=MLFLOW_UI_PORT)
     args = parser.parse_args(argv)
@@ -367,12 +605,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "generate":
         args.source = args.source or list(PILOT_SOURCES)
         return generate(args, api_key)
+    if args.command == "judge":
+        return judge(args, api_key)
     tracker = UsageTracker(PRICES, budget_usd=args.budget)
     with mlflow_server() as server:
         start_tracking(server.uri)  # before any client exists, so calls are traced
         with mlflow.start_run(run_name="pilot-check"):
             mlflow.log_params(
                 {
+                    "app_model": APP_MODEL,
                     "judge_model": JUDGE_MODEL,
                     "generator_model": GENERATOR_MODEL,
                     "embedding_model": EMBEDDING_MODEL,

@@ -13,6 +13,7 @@ from hr_assistant_evals.usage import (
     UsageTracker,
     cost_usd,
     find_cause,
+    labelled,
     parse_usage,
 )
 
@@ -209,6 +210,91 @@ def test_find_cause_sees_through_wrapping() -> None:
     except RuntimeError as wrapped:
         assert find_cause(wrapped, BudgetExceededError) is budget
         assert find_cause(wrapped, KeyError) is None
+
+
+def test_find_cause_looks_inside_exception_groups() -> None:
+    budget = BudgetExceededError("Budget reached")
+    wrapped = RuntimeError("library wrapper")
+    wrapped.__cause__ = budget
+    # How asyncio.TaskGroup reports the errors of its tasks.
+    group = ExceptionGroup("tasks failed", [ValueError("other"), wrapped])
+
+    assert find_cause(group, BudgetExceededError) is budget
+    assert find_cause(group, KeyError) is None
+
+
+def test_every_sent_request_is_timed() -> None:
+    ticks = iter([10.0, 12.5, 20.0, 20.25])  # sent, answered, sent, answered
+    tracker = UsageTracker(PRICES, budget_usd=Decimal("10"), clock=lambda: next(ticks))
+    answers = iter([200, 500])
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(next(answers), json={})
+    )
+    client = tracker.http_client(10, transport)
+
+    client.post("https://api.test/v1/x", json={"model": "judge-model"})
+    client.post("https://api.test/v1/x", json={"model": "judge-model"})
+
+    assert [(t.model, t.seconds, t.status) for t in tracker.timings] == [
+        ("judge-model", 2.5, 200),
+        ("judge-model", 0.25, 500),  # failed answers take time too
+    ]
+    assert tracker.seconds_since(0) == 2.75
+    assert tracker.seconds_since(1) == 0.25
+
+
+def test_refused_requests_are_not_timed() -> None:
+    tracker = UsageTracker(PRICES, budget_usd=Decimal("0"))  # already spent
+    client = tracker.http_client(10, fake_api([]))
+
+    with pytest.raises(BudgetExceededError):
+        client.post("https://api.test/v1/x", json={"model": "judge-model"})
+
+    assert tracker.timings == []
+
+
+def test_async_requests_are_timed() -> None:
+    tracker = UsageTracker(PRICES, budget_usd=Decimal("10"))
+
+    async def one_request() -> None:
+        async with tracker.async_http_client(10, fake_api([])) as client:
+            await client.post("https://api.test/v1/x", json={"model": "judge-model"})
+
+    asyncio.run(one_request())
+
+    (timing,) = tracker.timings
+    assert timing.model == "judge-model"
+    assert timing.seconds >= 0
+
+
+def test_usage_is_added_up_per_label_even_for_concurrent_tasks() -> None:
+    tracker = UsageTracker(PRICES, budget_usd=Decimal("10"))
+
+    async def labelled_requests(label: str, count: int) -> None:
+        with labelled(label):
+            async with tracker.async_http_client(10, fake_api([])) as client:
+                for _ in range(count):
+                    await client.post(
+                        "https://api.test/v1/x", json={"model": "judge-model"}
+                    )
+                    await asyncio.sleep(0)  # let the other task run in between
+
+    async def main() -> None:
+        async with asyncio.TaskGroup() as group:
+            group.create_task(labelled_requests("faithfulness", 2))
+            group.create_task(labelled_requests("refusal", 1))
+        async with tracker.async_http_client(10, fake_api([])) as client:
+            await client.post("https://api.test/v1/x", json={"model": "judge-model"})
+
+    asyncio.run(main())
+
+    assert tracker.requests_by_label == {"faithfulness": 2, "refusal": 1}
+    assert tracker.requests == 4  # the unlabelled request counts only overall
+    assert tracker.usage_by_label["faithfulness"]["judge-model"].input_tokens == (
+        1_200_000
+    )
+    assert tracker.label_cost("faithfulness") == Decimal("2.4")  # 1.2M x $2 per 1M
+    assert tracker.label_cost("unknown") == 0
 
 
 def test_find_cause_stops_on_a_loop() -> None:

@@ -19,10 +19,12 @@ from ragas.run_config import RunConfig, add_async_retry
 
 from hr_assistant_evals import clients, pilot
 from hr_assistant_evals.settings import (
+    APP_MODEL,
     EMBEDDING_MODEL,
     EVALS_API_KEY_VARIABLE,
     GENERATOR_MODEL,
     JUDGE_MODEL,
+    JUDGE_PARSE_RETRIES,
     MAX_COMPLETION_TOKENS,
     PRICES,
     RAGAS_MAX_ATTEMPTS,
@@ -273,9 +275,14 @@ def offline_clients(monkeypatch: pytest.MonkeyPatch, fake: FakeOpenAI) -> list[s
             usage, api_key=api_key, transport=fake.transport()
         )
 
+    def app(usage: UsageTracker, api_key: str) -> object:
+        keys.append(api_key)
+        return clients.app_client(usage, api_key=api_key, transport=fake.transport())
+
     monkeypatch.setattr(pilot, "judge_llm", judge)
     monkeypatch.setattr(pilot, "generator_llm", generator)
     monkeypatch.setattr(pilot, "judge_embeddings", embeddings)
+    monkeypatch.setattr(pilot, "app_client", app)
     return keys
 
 
@@ -286,9 +293,45 @@ def test_check_reports_ok_for_every_model(monkeypatch: pytest.MonkeyPatch) -> No
 
     results = asyncio.run(pilot.run_check(usage, FAKE_KEY))
 
-    assert results == {JUDGE_MODEL: "ok", GENERATOR_MODEL: "ok", EMBEDDING_MODEL: "ok"}
-    assert usage.requests == 3
-    assert keys == [FAKE_KEY] * 3  # every client got the evals' key explicitly
+    assert results == {
+        JUDGE_MODEL: "ok",
+        GENERATOR_MODEL: "ok",
+        EMBEDDING_MODEL: "ok",
+        APP_MODEL: "ok",
+    }
+    assert usage.requests == 4
+    assert keys == [FAKE_KEY] * 4  # every client got the evals' key explicitly
+    # The app model is called like the app calls it: the Responses API.
+    assert fake.paths[-1].endswith("/responses")
+    assert fake.last(APP_MODEL)["store"] is False
+
+
+def test_app_client_is_metered_with_the_evals_key() -> None:
+    fake = FakeOpenAI()
+    usage = tracker()
+    client = clients.app_client(usage, api_key=FAKE_KEY, transport=fake.transport())
+
+    response = client.responses.create(model=APP_MODEL, input="Hi", store=False)
+
+    assert response.output_text == fake.answer
+    assert client.api_key == FAKE_KEY
+    assert usage.usage_by_model[APP_MODEL].input_tokens == 300
+
+
+def test_judge_repeats_an_unparsable_answer_only_once() -> None:
+    # The model answers with text that isn't the expected JSON structure.
+    fake = FakeOpenAI(content="not json")
+    llm = clients.judge_llm(
+        tracker(), use_cache=False, api_key=FAKE_KEY, transport=fake.transport()
+    )
+
+    with pytest.raises(Exception):  # instructor's InstructorRetryException
+        asyncio.run(llm.agenerate("Is it ok?", Ping))
+
+    # Instructor's default would be 4 attempts (3 retries), each one paid.
+    assert len(fake.requests) == JUDGE_PARSE_RETRIES + 1
+    # The retry setting is instructor's own: it is not sent to OpenAI.
+    assert all("max_retries" not in request for request in fake.requests)
 
 
 def test_evals_key_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -392,3 +435,4 @@ def test_check_reports_a_rejected_model_and_continues(
     assert results[JUDGE_MODEL] == "ok"
     assert results[GENERATOR_MODEL].startswith("failed:")
     assert results[EMBEDDING_MODEL] == "ok"
+    assert results[APP_MODEL] == "ok"

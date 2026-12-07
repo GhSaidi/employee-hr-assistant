@@ -48,6 +48,10 @@ MAX_COMPLETION_TOKENS = 4096
 RAGAS_MAX_WORKERS = 4
 RAGAS_MAX_ATTEMPTS = 2
 RAGAS_MAX_WAIT_S = 20
+# The judge (instructor) sends a call again when it can't parse the answer into the
+# expected structure, appending the bad answer; each attempt is paid. Instructor's
+# default is 3 retries (4 attempts); 1 retry matches RAGAS_MAX_ATTEMPTS = 2.
+JUDGE_PARSE_RETRIES = 1
 
 
 @dataclass(frozen=True)
@@ -85,8 +89,14 @@ CANDIDATES_DIR = DATASETS_DIR / "candidates"
 PILOT_SOURCES = ("paid-holidays-policy.pdf", "staff-leave-of-absence-policy.pdf")
 PILOT_TESTSET_SIZE = 10
 
+# Questions written by hand (not generated), e.g. out-of-scope and adversarial ones.
+HANDWRITTEN_DIR = DATASETS_DIR / "handwritten"
+
 # The answer step retrieves exactly what the app retrieves.
 APP_TOP_K = direct.TOP_K
 # Metrics are reported at these K
 K_VALUES = tuple(sorted({1, 3, 10, APP_TOP_K}))
 METRIC_DEPTH = max(K_VALUES)  # retrieve as deep as the largest reported K
+
+# Shown with every latency figure, so it can't be read as the deployed app's latency.
+LATENCY_LABEL = "measured locally (this machine -> OpenAI), not production"

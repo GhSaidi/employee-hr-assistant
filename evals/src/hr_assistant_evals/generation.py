@@ -49,9 +49,13 @@ from ragas.tokenizers import get_default_tokenizer
 
 from .clients import ragas_run_config
 from .dataset import EvalSample, PageRef, QuestionType
+from .settings import GENERATOR_MODEL
 from .usage import PhaseUsage, UsageTracker
 
-PROVENANCE = "ragas"
+# Who wrote a question, plus the model: each sample names its own origin, without a
+# lookup in MLflow. The model is the one generator_llm() is built with.
+WRITER = "ragas"
+PROVENANCE = f"{WRITER}/{GENERATOR_MODEL}"
 
 # Ragas' synthesizers, by the name it records on each sample.
 QUESTION_TYPES: Mapping[str, QuestionType] = {
@@ -263,7 +267,7 @@ def relevant_pages(
 
 def sample_id(number: int) -> str:
     """The dataset id of the number-th generated sample (from 1): ragas-001, ..."""
-    return f"{PROVENANCE}-{number:03d}"
+    return f"{WRITER}-{number:03d}"
 
 
 def candidate(

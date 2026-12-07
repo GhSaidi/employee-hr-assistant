@@ -5,7 +5,13 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from hr_assistant_evals.dataset import EvalSample, PageRef, QuestionType, load_dataset
+from hr_assistant_evals.dataset import (
+    EvalSample,
+    PageRef,
+    QuestionType,
+    load_dataset,
+    load_datasets,
+)
 
 
 def answerable_sample(**overrides: Any) -> dict[str, Any]:
@@ -15,7 +21,7 @@ def answerable_sample(**overrides: Any) -> dict[str, Any]:
         "question_type": "single_hop",
         "reference_answer": "Six weeks.",
         "relevant_pages": [{"source": "leave.pdf", "page": 7}],
-        "provenance": "ragas",
+        "provenance": "ragas/gpt-6.1-terra",
     }
     sample.update(overrides)
     return sample
@@ -26,7 +32,7 @@ def refusal_sample(**overrides: Any) -> dict[str, Any]:
         "id": "oos-001",
         "question": "What is the company's stock price?",
         "question_type": "out_of_scope",
-        "provenance": "claude",
+        "provenance": "claude/claude-opus-5-5",
     }
     sample.update(overrides)
     return sample
@@ -92,3 +98,25 @@ def test_load_dataset_rejects_duplicate_ids(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="duplicate id"):
         load_dataset(path)
+
+
+def test_load_datasets_joins_files_in_order(tmp_path: Path) -> None:
+    generated = write_jsonl(tmp_path / "generated.jsonl", [answerable_sample()])
+    handwritten = write_jsonl(tmp_path / "handwritten.jsonl", [refusal_sample()])
+
+    samples = load_datasets([generated, handwritten])
+
+    assert [sample.id for sample in samples] == ["leave-001", "oos-001"]
+
+
+def test_load_datasets_rejects_an_id_used_in_two_files(tmp_path: Path) -> None:
+    first = write_jsonl(tmp_path / "first.jsonl", [answerable_sample()])
+    second = write_jsonl(tmp_path / "second.jsonl", [answerable_sample()])
+
+    with pytest.raises(ValueError, match="'leave-001' in first.jsonl and second"):
+        load_datasets([first, second])
+
+
+def test_load_datasets_needs_a_file() -> None:
+    with pytest.raises(ValueError, match="No dataset file"):
+        load_datasets([])

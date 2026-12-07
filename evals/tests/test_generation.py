@@ -237,7 +237,8 @@ def test_candidates_are_labelled_and_bad_samples_kept_aside() -> None:
         ("ragas-002", QuestionType.MULTI_HOP),
     ]
     assert accepted[1].relevant_pages == (PAGES["leave text"], PAGES["holiday text"])
-    assert {s.provenance for s in accepted} == {"ragas"}
+    # Writer plus model, so each sample names its origin without a lookup.
+    assert {s.provenance for s in accepted} == {f"ragas/{GENERATOR_MODEL}"}
     assert [row["number"] for row in rejected] == [3, 4]
     assert "not in the chunks" in str(rejected[0]["error"])
     assert "reference_answer" in str(rejected[1]["error"])
