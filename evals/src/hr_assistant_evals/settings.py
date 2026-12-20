@@ -66,20 +66,43 @@ class Price:
     input: Decimal
     cached_input: Decimal
     output: Decimal
+    # Input written to OpenAI's prompt cache, billed at this rate instead of the
+    # input rate. None: no write price known for the model (see usage.py).
+    cache_write: Decimal | None = None
 
 
-def _usd(input: str, cached_input: str, output: str) -> Price:
-    return Price(Decimal(input), Decimal(cached_input), Decimal(output))
+def _usd(
+    input: str, cached_input: str, output: str, cache_write: str | None = None
+) -> Price:
+    return Price(
+        Decimal(input),
+        Decimal(cached_input),
+        Decimal(output),
+        None if cache_write is None else Decimal(cache_write),
+    )
 
 
 # Standard-tier prices from https://developers.openai.com/api/docs/pricing.md,
-# read on 2026-11-29. A model missing here stops the run instead of costing $0.
+# read on 2026-11-29; cache-write prices (the default "30m write" column) read on
+# 2026-12-19. A model missing here stops the run instead of costing $0.
 PRICES = {
-    "gpt-6.1-terra": _usd(input="1.00", cached_input="0.05", output="5.00"),
-    "gpt-6.2-sol": _usd(input="2.00", cached_input="0.10", output="10.00"),
+    "gpt-6.1-terra": _usd(
+        input="1.00", cached_input="0.05", output="5.00", cache_write="1.25"
+    ),
+    "gpt-6.2-sol": _usd(
+        input="2.00", cached_input="0.10", output="10.00", cache_write="2.50"
+    ),
     "gpt-4.1-mini": _usd(input="0.40", cached_input="0.10", output="1.60"),
     "text-embedding-3-small": _usd(input="0.02", cached_input="0.02", output="0"),
 }
+
+# OpenAI's prompt cache keeps written input for 30 minutes unless a request asks
+# for longer; only that default is priced above. Longer retention costs more
+# ("12h": 2.5x the input rate), so requests asking for it are refused.
+PRICED_CACHE_TTLS = frozenset({"30m"})
+# Writes reported for a model without a write price are counted at this multiple of
+# its input rate: the highest write rate OpenAI lists, so the estimate errs high.
+UNPRICED_CACHE_WRITE_MULTIPLIER = Decimal("2.5")
 
 # Question generation. Candidates are written here for review before they become a
 # dataset. The pilot builds its knowledge graph from two short policies in full, to

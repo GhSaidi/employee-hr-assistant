@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import json
 from decimal import Decimal
 
@@ -6,6 +7,7 @@ import httpx2 as httpx  # the HTTP library openai 3.x is built on
 import pytest
 from openai import OpenAI
 
+from hr_assistant_evals.settings import PRICES as REAL_PRICES
 from hr_assistant_evals.settings import Price
 from hr_assistant_evals.usage import (
     BudgetExceededError,
@@ -88,7 +90,8 @@ def test_report_shows_every_digit() -> None:
 
     # 3*2/1e6 + 1*10/1e6 = 0.000016; 4 decimals would have printed $0.0000.
     assert tracker.report_lines() == [
-        "judge-model: 3 input tokens (0 cached), 1 output tokens, $0.000016",
+        "judge-model: 3 input tokens (0 cached, 0 written to cache), 1 output "
+        "tokens, $0.000016",
         "requests: 1, total cost: $0.000016",
     ]
 
@@ -295,6 +298,104 @@ def test_usage_is_added_up_per_label_even_for_concurrent_tasks() -> None:
     )
     assert tracker.label_cost("faithfulness") == Decimal("2.4")  # 1.2M x $2 per 1M
     assert tracker.label_cost("unknown") == 0
+
+
+def test_parse_usage_reads_cache_writes_from_both_apis() -> None:
+    chat = {"usage": {"prompt_tokens": 1261, "prompt_tokens_details": {
+        "cached_tokens": 0, "cache_write_tokens": 1258}}}  # fmt: skip
+    responses = {"usage": {"input_tokens": 1261, "input_tokens_details": {
+        "cached_tokens": None, "cache_write_tokens": 1258}}}  # fmt: skip
+
+    assert (
+        parse_usage(chat)
+        == parse_usage(responses)
+        == Usage(input_tokens=1261, cache_write_tokens=1258)
+    )
+
+
+def test_the_first_judged_run_costs_what_openai_billed() -> None:
+    """Token counts of the first judged run (2026-12-19, read from its MLflow run).
+
+    The tracker said $0.4823189 then: it billed the 96,525 written tokens at the
+    input rate ($2.00 per 1M) instead of the write rate ($2.50).
+    """
+    tracker = UsageTracker(REAL_PRICES, budget_usd=Decimal("10"))
+    sol = Usage(input_tokens=123_810, output_tokens=22_846, cache_write_tokens=96_525)
+    tracker.usage_by_model = {
+        "gpt-6.2-sol": sol,
+        "gpt-4.1-mini": Usage(input_tokens=9_847, output_tokens=1_397),
+        "text-embedding-3-small": Usage(input_tokens=3_245),
+    }
+
+    # sol: (27,285 x 2 + 96,525 x 2.50 + 22,846 x 10) / 1M = 0.5243425
+    assert tracker.cost_of("gpt-6.2-sol") == Decimal("0.5243425")
+    assert tracker.spent_usd == Decimal("0.5305814")
+
+
+def test_unpriced_cache_writes_are_counted_high_and_stop_the_next_request() -> None:
+    prices = {"no-write-price": SOL, "priced": dataclasses.replace(SOL, cache_write=Decimal("2.50"))}  # fmt: skip
+    tracker = UsageTracker(prices, budget_usd=Decimal("100"))
+    writes = {"prompt_tokens": 1_000_000, "prompt_tokens_details": {"cache_write_tokens": 1_000_000}}  # fmt: skip
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"usage": writes})
+    )
+    client = tracker.http_client(10, transport)
+
+    # The paid answer is kept and counted, at 2.5x the input rate (errs high).
+    response = client.post("https://api.test/v1/x", json={"model": "no-write-price"})
+    assert response.status_code == 200
+    assert tracker.cost_of("no-write-price") == Decimal("5.00")  # 1M x $2 x 2.5
+    assert tracker.unpriced_cache_writes == {"no-write-price"}
+    # The next request for that model is refused before sending; others still run.
+    with pytest.raises(BudgetExceededError, match="no cache-write price"):
+        client.post("https://api.test/v1/x", json={"model": "no-write-price"})
+    client.post("https://api.test/v1/x", json={"model": "priced"})
+    assert tracker.requests == 2
+    assert tracker.cost_of("priced") == Decimal("2.50")  # its own write price
+    assert any("estimate" in line for line in tracker.report_lines())
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"prompt_cache_options": {"mode": "implicit", "ttl": "12h"}},
+        {"prompt_cache_retention": "24h"},
+        {"input": [{"content": "hi", "cache_breakpoint": {"ttl": "12h"}}]},
+    ],
+)
+def test_unpriced_cache_retention_is_refused_before_sending(
+    body: dict[str, object],
+) -> None:
+    calls: list[str] = []
+    client = UsageTracker(PRICES, budget_usd=Decimal("1")).http_client(
+        10, fake_api(calls)
+    )
+
+    with pytest.raises(BudgetExceededError, match="prompt-cache"):
+        client.post("https://api.test/v1/x", json={"model": "judge-model", **body})
+
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"prompt_cache_options": {"mode": "explicit"}},  # no breakpoints: no writes
+        {"prompt_cache_options": {"ttl": "30m"}},
+        {"prompt_cache_retention": "in_memory"},
+        {"messages": [{"role": "user", "content": "What is a ttl of 12h?"}]},
+    ],
+)
+def test_priced_or_absent_cache_settings_are_sent(body: dict[str, object]) -> None:
+    calls: list[str] = []
+    client = UsageTracker(PRICES, budget_usd=Decimal("1")).http_client(
+        10, fake_api(calls)
+    )
+
+    client.post("https://api.test/v1/x", json={"model": "judge-model", **body})
+
+    assert calls == ["judge-model"]
 
 
 def test_find_cause_stops_on_a_loop() -> None:

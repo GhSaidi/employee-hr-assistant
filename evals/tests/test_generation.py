@@ -297,7 +297,8 @@ def test_graph_and_questions_are_metered_separately(
     assert (result.generated, len(result.candidates)) == (4, 2)
     assert pilot.generation_report(result, len(chunks))[:2] == [
         "knowledge graph: 2 chunks, 2 requests, $0.003, $0.0015 per chunk",
-        f"  {GENERATOR_MODEL}: 2000 input (0 cached), 200 output tokens",
+        f"  {GENERATOR_MODEL}: 2000 input (0 cached, 0 written to cache), "
+        "200 output tokens",
     ]
 
 
@@ -386,6 +387,7 @@ def test_phase_metrics_show_tokens_per_model() -> None:
         "graph.cost_per_item_usd": 0.00075,
         f"graph.{GENERATOR_MODEL}.input_tokens": 1000,
         f"graph.{GENERATOR_MODEL}.cached_input_tokens": 0,
+        f"graph.{GENERATOR_MODEL}.cache_write_tokens": 0,
         f"graph.{GENERATOR_MODEL}.output_tokens": 100,
     }
 

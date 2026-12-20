@@ -172,9 +172,9 @@ def test_budget_refusal_is_not_retried_through_the_generator() -> None:
     checks: list[str] = []
     original = no_budget.check_request
 
-    def counting(model: str) -> None:
+    def counting(model: str, body: Mapping[str, object]) -> None:
         checks.append(model)
-        original(model)
+        original(model, body)
 
     no_budget.check_request = counting
     llm = clients.generator_llm(

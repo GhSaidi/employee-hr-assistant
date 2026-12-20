@@ -500,12 +500,8 @@ def no_tracing() -> Generator[None]:
         mlflow_tracing.enable()
 
 
-@pytest.mark.usefixtures("no_tracing")
-def test_judged_run_meters_both_phases_and_records_failures(
-    collection: chromadb.Collection, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Every judge answer is unparsable: each metric fails after its retries.
-    fake = FakeOpenAI(content="not json")
+def use_fake_clients(monkeypatch: pytest.MonkeyPatch, fake: FakeOpenAI) -> None:
+    """run_judged builds its clients against the fake API (no cache, no network)."""
 
     def judge(usage: UsageTracker, api_key: str) -> InstructorLLM:
         return clients.judge_llm(
@@ -523,10 +519,19 @@ def test_judged_run_meters_both_phases_and_records_failures(
     monkeypatch.setattr(pilot, "judge_llm", judge)
     monkeypatch.setattr(pilot, "judge_embeddings", embeddings)
     monkeypatch.setattr(pilot, "app_client", app)
+
+
+@pytest.mark.usefixtures("no_tracing")
+def test_judged_run_meters_both_phases_and_records_failures(
+    collection: chromadb.Collection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Every judge answer is unparsable: each metric fails after its retries.
+    use_fake_clients(monkeypatch, FakeOpenAI(content="not json"))
     usage = tracker()
 
     run = pilot.run_judged(usage, FAKE_KEY, [answerable(), out_of_scope()], collection)
 
+    assert run.stopped is None
     assert set(run.trace_ids) == {"ragas-001", "claude-001"}
     assert run.answer_usage.requests == 4  # an embedding and an answer per question
     assert set(run.answer_usage.usage_by_model) == {EMBEDDING_MODEL, APP_MODEL}
@@ -545,3 +550,57 @@ def test_judged_run_meters_both_phases_and_records_failures(
         **{name: attempts for name in RAGAS_METRICS},
         REFUSAL: 2 * attempts,
     }
+
+
+def test_outcomes_finished_before_a_budget_stop_are_kept() -> None:
+    async def refused_later() -> MetricResult:
+        await asyncio.sleep(0.05)  # the other job finishes first
+        raise BudgetExceededError("Budget of $1 reached")
+
+    jobs: list[judging.Job] = [
+        ("q1", FAITHFULNESS, value(0.5)),
+        ("q2", FAITHFULNESS, refused_later),
+    ]
+    outcomes: dict[str, dict[str, Outcome]] = {}
+
+    with pytest.raises(BudgetExceededError):
+        asyncio.run(judging.run_jobs(jobs, max_workers=2, outcomes=outcomes))
+
+    assert outcomes["q1"][FAITHFULNESS] == Outcome(value=0.5)  # paid: kept
+    assert outcomes["q2"] == {}
+
+
+# Fake API costs: an answer step (embedding + gpt-4.1-mini) is $0.00016816, so a
+# budget below that stops the answers at the second question.
+ONE_ANSWER_STEP_USD = Decimal("0.00016816")
+
+
+@pytest.mark.usefixtures("no_tracing")
+def test_a_stop_during_the_answers_keeps_them_and_skips_the_judge(
+    collection: chromadb.Collection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use_fake_clients(monkeypatch, FakeOpenAI())
+    usage = UsageTracker(PRICES, budget_usd=Decimal("0.0001"))
+
+    run = pilot.run_judged(usage, FAKE_KEY, [answerable(), out_of_scope()], collection)
+
+    assert run.stopped is not None and "Budget" in run.stopped
+    assert [r.answer.sample.id for r in run.results] == ["ragas-001"]
+    assert run.answer_usage.cost_usd == ONE_ANSWER_STEP_USD
+    assert run.judge_usage.requests == 0
+    assert run.results[0].outcomes == {}
+
+
+@pytest.mark.usefixtures("no_tracing")
+def test_a_stop_during_the_judge_keeps_every_answer(
+    collection: chromadb.Collection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    use_fake_clients(monkeypatch, FakeOpenAI(content="not json"))
+    # Enough for both answers and the first judge calls, not for the retries.
+    usage = UsageTracker(PRICES, budget_usd=2 * ONE_ANSWER_STEP_USD + Decimal("0.0001"))
+
+    run = pilot.run_judged(usage, FAKE_KEY, [answerable(), out_of_scope()], collection)
+
+    assert run.stopped is not None and "Budget" in run.stopped
+    assert [r.answer.sample.id for r in run.results] == ["ragas-001", "claude-001"]
+    assert run.judge_usage.requests >= 1  # the stop came during the judge phase

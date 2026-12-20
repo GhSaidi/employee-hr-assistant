@@ -59,6 +59,7 @@ from .judging import (
     APP_RECALL,
     AppAnswer,
     MetricCost,
+    Outcome,
     QuestionResult,
     answer_sample,
     judge_jobs,
@@ -180,6 +181,7 @@ def phase_metrics(name: str, phase: PhaseUsage, count: int) -> dict[str, float]:
     for model, usage in phase.usage_by_model.items():
         metrics[f"{name}.{model}.input_tokens"] = usage.input_tokens
         metrics[f"{name}.{model}.cached_input_tokens"] = usage.cached_input_tokens
+        metrics[f"{name}.{model}.cache_write_tokens"] = usage.cache_write_tokens
         metrics[f"{name}.{model}.output_tokens"] = usage.output_tokens
     return metrics
 
@@ -218,7 +220,8 @@ def generation_report(result: GenerationResult, chunk_count: int) -> list[str]:
         )
         lines.extend(
             f"  {model}: {usage.input_tokens} input ({usage.cached_input_tokens} "
-            f"cached), {usage.output_tokens} output tokens"
+            f"cached, {usage.cache_write_tokens} written to cache), "
+            f"{usage.output_tokens} output tokens"
             for model, usage in phase.usage_by_model.items()
         )
     if result.question_usage is None:
@@ -364,6 +367,9 @@ class JudgedRun:
     trace_ids: dict[str, str]  # each question's MLflow trace (the app's answer step)
     answer_usage: PhaseUsage
     judge_usage: PhaseUsage
+    # Why the run stopped early (budget, or something that can't be priced); None if
+    # it finished. A stopped run keeps everything finished before the stop.
+    stopped: str | None = None
 
 
 def run_judged(
@@ -376,31 +382,51 @@ def run_judged(
 
     Each question's answer step runs inside its own trace, so the app's OpenAI calls
     appear under it and its scores can be attached to it afterwards.
+
+    A refusal by the usage tracker (budget spent, or something that can't be priced)
+    doesn't raise: the run stops there and returns what was finished before, since
+    it is paid for. A stop during the answers skips the judge phase.
     """
     client = app_client(tracker, api_key=api_key)
     llm = judge_llm(tracker, api_key=api_key)
     metrics = judge_metrics(llm, judge_embeddings(tracker, api_key=api_key))
+    stopped: str | None = None
 
     start = tracker.snapshot()
     answers: list[AppAnswer] = []
     trace_ids: dict[str, str] = {}
-    for sample in samples:
-        with mlflow.start_span(name=f"question {sample.id}") as span:
-            span.set_inputs({"id": sample.id, "question": sample.question})
-            answer = answer_sample(sample, collection, client, tracker)
-            span.set_outputs({"answer": answer.raw_answer})
-        trace_ids[sample.id] = span.trace_id
-        answers.append(answer)
+    try:
+        for sample in samples:
+            with mlflow.start_span(name=f"question {sample.id}") as span:
+                span.set_inputs({"id": sample.id, "question": sample.question})
+                answer = answer_sample(sample, collection, client, tracker)
+                span.set_outputs({"answer": answer.raw_answer})
+            trace_ids[sample.id] = span.trace_id
+            answers.append(answer)
+    except Exception as error:
+        stopped = stop_reason(error)
     answer_usage = tracker.since(start)
 
     start = tracker.snapshot()
-    outcomes = asyncio.run(
-        run_jobs(judge_jobs(answers, metrics, llm), RAGAS_MAX_WORKERS)
-    )
+    outcomes: dict[str, dict[str, Outcome]] = {}
+    if stopped is None:
+        jobs = judge_jobs(answers, metrics, llm)
+        try:
+            asyncio.run(run_jobs(jobs, RAGAS_MAX_WORKERS, outcomes))
+        except Exception as error:
+            stopped = stop_reason(error)
     judge_usage = tracker.since(start)
 
     results = [QuestionResult(a, outcomes.get(a.sample.id, {})) for a in answers]
-    return JudgedRun(results, trace_ids, answer_usage, judge_usage)
+    return JudgedRun(results, trace_ids, answer_usage, judge_usage, stopped)
+
+
+def stop_reason(error: Exception) -> str:
+    """The tracker's refusal behind `error`; any other error is raised again."""
+    refusal = find_cause(error, BudgetExceededError)
+    if refusal is None:
+        raise error
+    return str(refusal)
 
 
 JUDGE_SOURCE = AssessmentSource(source_type="LLM_JUDGE", source_id=JUDGE_MODEL)
@@ -456,6 +482,7 @@ def metric_cost_metrics(costs: Mapping[str, MetricCost]) -> dict[str, float]:
         for model, usage in cost.usage_by_model.items():
             metrics[f"{prefix}.{model}.input_tokens"] = usage.input_tokens
             metrics[f"{prefix}.{model}.cached_input_tokens"] = usage.cached_input_tokens
+            metrics[f"{prefix}.{model}.cache_write_tokens"] = usage.cache_write_tokens
             metrics[f"{prefix}.{model}.output_tokens"] = usage.output_tokens
     return metrics
 
@@ -551,21 +578,18 @@ def judge(args: argparse.Namespace, api_key: str) -> int:
             )
             try:
                 run = run_judged(tracker, api_key, samples, collection)
-            except Exception as error:
-                mlflow.log_metrics(tracker.summary())  # what was spent before stopping
-                budget = find_cause(error, BudgetExceededError)
-                if budget is None:
-                    raise
-                print(f"stopped: {budget}", file=sys.stderr)
-                for line in tracker.report_lines():
-                    print(f"  {line}")
-                return 1
+            except Exception:
+                mlflow.log_metrics(tracker.summary())  # what was spent before failing
+                raise
             summary = summarize(run.results)
             costs = metric_costs(tracker, run.results)
             # The paid results go to disk first: whatever happens while logging,
-            # they're kept.
-            results_path = save_results(run.results, RESULTS_DIR, label)
+            # they're kept. A stopped run's file is marked as partial.
+            name = f"{label}.partial" if run.stopped else label
+            results_path = save_results(run.results, RESULTS_DIR, name)
             print(f"results written: {results_path}")
+            if run.stopped:
+                mlflow.set_tag("stopped", run.stopped[:500])
             try:
                 log_judged_run(run, summary, costs, tracker, results_path)
             except Exception:
@@ -587,7 +611,13 @@ def judge(args: argparse.Namespace, api_key: str) -> int:
     )
     if failed:
         print(f"{failed} metric calls failed; see the errors column in questions.json")
-    return 1 if failed else 0
+    if run.stopped:
+        print(
+            f"stopped early: {run.stopped} Results cover only the work finished "
+            "before the stop.",
+            file=sys.stderr,
+        )
+    return 1 if failed or run.stopped else 0
 
 
 def serve_ui(port: int) -> int:

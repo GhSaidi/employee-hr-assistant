@@ -2,9 +2,12 @@
 
 The tracker plugs into the HTTP clients the OpenAI SDK uses, so it sees every
 request, whether it comes from our code, Ragas or LangChain:
-- before a request: stop if its model has no price or the budget is already spent
-  (fail closed);
-- after a successful response: read its token usage and add up the cost.
+- before a request: stop if its model has no price, if it asks for a prompt-cache
+  retention without a price, if its model reported cache writes without a write
+  price, or if the budget is already spent (fail closed);
+- after a successful response: read its token usage and add up the cost. A
+  response is never refused: it is already paid for, and refusing it would throw
+  the answer away. A problem it reveals stops the next request instead.
 
 The budget is a per-run limit chosen when a pilot command starts. Requests that
 are already on their way when it is reached still finish and are billed, so a run
@@ -27,7 +30,7 @@ from typing import Any, cast
 import httpx2 as httpx
 from openai import OpenAIError
 
-from .settings import Price
+from .settings import PRICED_CACHE_TTLS, UNPRICED_CACHE_WRITE_MULTIPLIER, Price
 
 # Key under which the request hook stores when a request was sent (httpx's request
 # extensions: a dict that travels with the request to its response).
@@ -104,15 +107,19 @@ class RequestTiming:
 
 @dataclass(frozen=True)
 class Usage:
-    input_tokens: int = 0  # including cached input tokens
-    cached_input_tokens: int = 0
+    input_tokens: int = 0  # including cached and cache-written input tokens
+    cached_input_tokens: int = 0  # read from OpenAI's prompt cache
     output_tokens: int = 0  # including hidden reasoning tokens
+    # Written to OpenAI's prompt cache. OpenAI turns the cache on by default and
+    # bills written tokens at the write rate instead of the input rate.
+    cache_write_tokens: int = 0
 
     def __add__(self, other: "Usage") -> "Usage":
         return Usage(
             self.input_tokens + other.input_tokens,
             self.cached_input_tokens + other.cached_input_tokens,
             self.output_tokens + other.output_tokens,
+            self.cache_write_tokens + other.cache_write_tokens,
         )
 
     def __sub__(self, other: "Usage") -> "Usage":
@@ -120,6 +127,7 @@ class Usage:
             self.input_tokens - other.input_tokens,
             self.cached_input_tokens - other.cached_input_tokens,
             self.output_tokens - other.output_tokens,
+            self.cache_write_tokens - other.cache_write_tokens,
         )
 
 
@@ -148,19 +156,65 @@ def parse_usage(body: Mapping[str, Any]) -> Usage:
     )
     return Usage(
         input_tokens=int(usage.get("prompt_tokens", usage.get("input_tokens", 0))),
-        cached_input_tokens=int(details.get("cached_tokens", 0)),
+        cached_input_tokens=int(details.get("cached_tokens") or 0),
         output_tokens=int(
             usage.get("completion_tokens", usage.get("output_tokens", 0))
         ),
+        cache_write_tokens=int(details.get("cache_write_tokens") or 0),
     )
 
 
+# Request settings that choose how long OpenAI keeps written input in its prompt
+# cache: "ttl" (in prompt_cache_options or on a cache breakpoint) and the older
+# models' "prompt_cache_retention" ("in_memory" is the default, "24h" costs more).
+_CACHE_RETENTION_KEYS = frozenset({"ttl", "prompt_cache_retention"})
+_DEFAULT_RETENTION = "in_memory"
+
+
+def _retention_settings(value: object) -> Generator[tuple[str, object]]:
+    """Every cache-retention key in a JSON request body, at any depth.
+
+    Only keys are matched, never text: a prompt mentioning "ttl" doesn't count.
+    """
+    if isinstance(value, dict):
+        for key, item in cast(dict[str, object], value).items():
+            if key in _CACHE_RETENTION_KEYS:
+                yield key, item
+            yield from _retention_settings(item)
+    elif isinstance(value, list):
+        for item in cast(list[object], value):
+            yield from _retention_settings(item)
+
+
+def check_cache_settings(body: Mapping[str, object]) -> None:
+    """Refuse a request that asks for a cache retention we have no price for."""
+    for key, value in _retention_settings(dict(body)):
+        if value in PRICED_CACHE_TTLS or value == _DEFAULT_RETENTION:
+            continue
+        raise BudgetExceededError(
+            f"Request asks for prompt-cache {key}={value!r}, which has no configured "
+            "price; request not sent."
+        )
+
+
+def cache_write_rate(price: Price) -> Decimal:
+    """The write rate, or an estimate that errs high when the model has none."""
+    if price.cache_write is not None:
+        return price.cache_write
+    return price.input * UNPRICED_CACHE_WRITE_MULTIPLIER
+
+
 def cost_usd(usage: Usage, price: Price) -> Decimal:
-    """Exact cost (Decimal arithmetic: no binary rounding noise, see settings.Price)."""
-    uncached = usage.input_tokens - usage.cached_input_tokens
+    """Exact cost (Decimal arithmetic: no binary rounding noise, see settings.Price).
+
+    Cache writes are not an extra fee: written tokens are input tokens billed at
+    the write rate instead of the input rate (OpenAI's prompt caching guide).
+    """
+    plain = usage.input_tokens - usage.cached_input_tokens - usage.cache_write_tokens
     return (
-        uncached * price.input
+        plain * price.input
         + usage.cached_input_tokens * price.cached_input
+        + usage.cache_write_tokens * cache_write_rate(price)
         + usage.output_tokens * price.output
     ) / 1_000_000
 
@@ -181,6 +235,9 @@ class UsageTracker:
         # Usage and request counts of labelled work (see usage_label), per model.
         self.usage_by_label: dict[str, dict[str, Usage]] = {}
         self.requests_by_label: dict[str, int] = {}
+        # Models that reported cache writes without a write price: their cost so far
+        # is an estimate that errs high, and no further request for them is sent.
+        self.unpriced_cache_writes: set[str] = set()
 
     def label_cost(self, label: str) -> Decimal:
         """Exact cost of the requests made under `label`."""
@@ -219,14 +276,31 @@ class UsageTracker:
             # Fail closed: an unpriced model would make the budget meaningless.
             raise BudgetExceededError(f"No price configured for model {model!r}.")
 
-    def check_request(self, model: str) -> None:
-        """Run before sending: refuse unpriced models, then check the budget."""
+    def check_cache_writes(self, model: str) -> None:
+        if model in self.unpriced_cache_writes:
+            raise BudgetExceededError(
+                f"{model} reported prompt-cache writes, but no cache-write price is "
+                "configured; they were counted at "
+                f"{UNPRICED_CACHE_WRITE_MULTIPLIER}x the input rate. Request not sent."
+            )
+
+    def check_request(self, model: str, body: Mapping[str, object]) -> None:
+        """Run before sending: refuse what can't be priced, then check the budget."""
         self.check_price(model)
+        self.check_cache_writes(model)
+        check_cache_settings(body)
         self.check_budget()
 
     def record(self, model: str, body: Mapping[str, Any]) -> None:
+        """Add up a paid response's usage (see the module docstring).
+
+        Only a model without any price is refused, since nothing could be counted;
+        its requests are refused before sending, so a response can't get here.
+        """
         self.check_price(model)
         usage = parse_usage(body)
+        if usage.cache_write_tokens and self.prices[model].cache_write is None:
+            self.unpriced_cache_writes.add(model)  # the next request is refused
         self.usage_by_model[model] = self.usage_by_model.get(model, Usage()) + usage
         self.requests += 1
         label = usage_label.get()
@@ -264,16 +338,23 @@ class UsageTracker:
         for model, usage in self.usage_by_model.items():
             result[f"{model}.input_tokens"] = usage.input_tokens
             result[f"{model}.cached_input_tokens"] = usage.cached_input_tokens
+            result[f"{model}.cache_write_tokens"] = usage.cache_write_tokens
             result[f"{model}.output_tokens"] = usage.output_tokens
             result[f"{model}.cost_usd"] = float(self.cost_of(model))
+        result["models_with_unpriced_cache_writes"] = len(self.unpriced_cache_writes)
         return result
 
     def report_lines(self) -> list[str]:
         """Exact costs for the terminal: every digit, no rounding, no float noise."""
         lines = [
             f"{model}: {usage.input_tokens} input tokens "
-            f"({usage.cached_input_tokens} cached), {usage.output_tokens} output "
-            f"tokens, ${self.cost_of(model):f}"
+            f"({usage.cached_input_tokens} cached, {usage.cache_write_tokens} written "
+            f"to cache), {usage.output_tokens} output tokens, ${self.cost_of(model):f}"
+            + (
+                " (estimate: no cache-write price)"
+                if model in self.unpriced_cache_writes
+                else ""
+            )
             for model, usage in self.usage_by_model.items()
         ]
         lines.append(f"requests: {self.requests}, total cost: ${self.spent_usd:f}")
@@ -282,19 +363,22 @@ class UsageTracker:
     # HTTP hooks. The model comes from the request body, which every OpenAI call has.
 
     @staticmethod
-    def _model_of(request: httpx.Request) -> str:
-        """The request's model, or "" if the body has none (then it is refused)."""
+    def _body_of(request: httpx.Request) -> dict[str, object]:
+        """The request's JSON object, or {} (then it has no model and is refused)."""
         try:
             body: object = json.loads(request.content)
         except (httpx.RequestNotRead, ValueError):  # streamed or non-JSON body
-            return ""
-        if not isinstance(body, dict):
-            return ""
-        model = cast(dict[str, object], body).get("model")  # JSON object
+            return {}
+        return cast(dict[str, object], body) if isinstance(body, dict) else {}
+
+    @classmethod
+    def _model_of(cls, request: httpx.Request) -> str:
+        """The request's model, or "" if the body has none (then it is refused)."""
+        model = cls._body_of(request).get("model")
         return model if isinstance(model, str) else ""
 
     def _on_request(self, request: httpx.Request) -> None:
-        self.check_request(self._model_of(request))
+        self.check_request(self._model_of(request), self._body_of(request))
         # Only requests that passed the checks are timed: refused ones aren't sent.
         request.extensions[_SENT_AT] = self.clock()
 

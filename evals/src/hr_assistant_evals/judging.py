@@ -294,7 +294,9 @@ def outcome_of(result: MetricResult) -> Outcome:
 
 
 async def run_jobs(
-    jobs: Sequence[Job], max_workers: int
+    jobs: Sequence[Job],
+    max_workers: int,
+    outcomes: dict[str, dict[str, Outcome]] | None = None,
 ) -> dict[str, dict[str, Outcome]]:
     """Run the jobs, at most max_workers at once; outcomes by question id and metric.
 
@@ -302,8 +304,10 @@ async def run_jobs(
     max_workers requests in flight (the bound usage.py's overshoot estimate assumes).
     A budget refusal, even wrapped by a library, stops everything: the other jobs
     are cancelled and BudgetExceededError is raised. Any other error is recorded.
+    Pass `outcomes` to keep the finished outcomes when a refusal stops the run:
+    they are paid for.
     """
-    outcomes: dict[str, dict[str, Outcome]] = {}
+    outcomes = {} if outcomes is None else outcomes
     for question_id, _, _ in jobs:
         outcomes.setdefault(question_id, {})
     slots = asyncio.Semaphore(max_workers)
