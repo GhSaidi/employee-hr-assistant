@@ -74,6 +74,19 @@ RAGAS_METRICS = (
 
 REFUSED, ANSWERED = "refused", "answered"
 
+
+def at_k(name: str, k: int) -> str:
+    """A metric's name at a cutoff, e.g. recall_at_4.
+
+    MLflow accepts only letters, digits, "_", "-", ".", " ", ":" and "/" in metric
+    names (its server refused "retrieval.hit@1" on 2026-12-19, after the paid work).
+    """
+    return f"{name}_at_{k}"
+
+
+# Recall at the app's own cutoff: the share of relevant pages the model got to see.
+APP_RECALL = at_k("recall", APP_TOP_K)
+
 # The refusal verdict's prompt (Ragas fills in the {placeholders} with str.format).
 # The question and the response are untrusted: the judge is told to classify them,
 # not to follow them.
@@ -341,10 +354,10 @@ class QuestionResult:
         retrieved, relevant = self.answer.retrieved_pages, set(sample.relevant_pages)
         metrics = {"mrr": reciprocal_rank(retrieved, relevant, METRIC_DEPTH)}
         for k in K_VALUES:
-            metrics[f"hit@{k}"] = hit_rate_at_k(retrieved, relevant, k)
-            metrics[f"recall@{k}"] = recall_at_k(retrieved, relevant, k)
-            metrics[f"precision@{k}"] = precision_at_k(retrieved, relevant, k)
-            metrics[f"ndcg@{k}"] = ndcg_at_k(retrieved, relevant, k)
+            metrics[at_k("hit", k)] = hit_rate_at_k(retrieved, relevant, k)
+            metrics[at_k("recall", k)] = recall_at_k(retrieved, relevant, k)
+            metrics[at_k("precision", k)] = precision_at_k(retrieved, relevant, k)
+            metrics[at_k("ndcg", k)] = ndcg_at_k(retrieved, relevant, k)
         return metrics
 
     def citation_validity(self) -> float | None:
@@ -457,6 +470,47 @@ def summarize(results: Sequence[QuestionResult]) -> dict[str, float]:
     return summary
 
 
+def result_record(result: QuestionResult) -> dict[str, object]:
+    """Everything known about one question after the run, as JSON-ready data.
+
+    Written to a local file before anything is logged to MLflow, so a logging
+    failure can't lose paid results; complete enough to read without MLflow.
+    """
+    answer, sample = result.answer, result.answer.sample
+    return {
+        "id": sample.id,
+        "question_type": sample.question_type.value,
+        "provenance": sample.provenance,
+        "question": sample.question,
+        "reference_answer": sample.reference_answer,
+        "relevant_pages": [page.model_dump() for page in sample.relevant_pages],
+        "answer": answer.raw_answer,
+        "passages": [
+            {
+                "source": passage.metadata.get("source"),
+                "page": passage.metadata.get("page"),
+                "distance": passage.distance,
+                "text": passage.text,
+            }
+            for passage in answer.passages
+        ],
+        "retrieved_pages": [page.model_dump() for page in answer.retrieved_pages],
+        "latency_s": {
+            "embed": answer.latency.embed_s,
+            "search": answer.latency.search_s,
+            "generate": answer.latency.generate_s,
+            "total": answer.latency.total_s,
+        },
+        "refused": result.refused,
+        "outcomes": {
+            name: {"value": o.value, "reason": o.reason, "error": o.error}
+            for name, o in result.outcomes.items()
+        },
+        "retrieval": result.retrieval(),
+        "citation_validity": result.citation_validity(),
+    }
+
+
 def question_rows(results: Sequence[QuestionResult]) -> dict[str, list[object]]:
     """One row per question, as columns (MLflow's log_table format)."""
     columns: dict[str, list[object]] = {}
@@ -485,7 +539,7 @@ def question_rows(results: Sequence[QuestionResult]) -> dict[str, list[object]]:
                     for name, o in result.outcomes.items()
                     if o.error is not None
                 ),
-                f"recall@{APP_TOP_K}": retrieval.get(f"recall@{APP_TOP_K}"),
+                APP_RECALL: retrieval.get(APP_RECALL),
                 "citation_validity": result.citation_validity(),
                 "latency_total_s": answer.latency.total_s,
             }

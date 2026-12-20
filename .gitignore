@@ -16,6 +16,8 @@ notes/
 evals/mlflow.db
 evals/mlartifacts/
 evals/mlflow-server.log
+# Each judged run's full results (also logged to MLflow; kept if logging fails)
+evals/results/
 # MLflow's default store, created when the location isn't set explicitly
 mlruns/
 # Ragas' cache of paid model responses (one folder per model and settings fingerprint)

@@ -56,6 +56,7 @@ from .generation import (
     select_chunks,
 )
 from .judging import (
+    APP_RECALL,
     AppAnswer,
     MetricCost,
     QuestionResult,
@@ -64,6 +65,7 @@ from .judging import (
     judge_metrics,
     metric_costs,
     question_rows,
+    result_record,
     run_jobs,
     summarize,
 )
@@ -85,6 +87,7 @@ from .settings import (
     PRICES,
     RAGAS_MAX_ATTEMPTS,
     RAGAS_MAX_WORKERS,
+    RESULTS_DIR,
 )
 from .tracking import mlflow_server, start_tracking
 from .usage import BudgetExceededError, PhaseUsage, UsageTracker, find_cause
@@ -425,7 +428,7 @@ def log_question_feedback(trace_id: str, result: QuestionResult) -> None:
                 source=JUDGE_SOURCE,
             )
     deterministic = {
-        f"recall@{APP_TOP_K}": result.retrieval().get(f"recall@{APP_TOP_K}"),
+        APP_RECALL: result.retrieval().get(APP_RECALL),
         "citation_validity": result.citation_validity(),
     }
     for name, value in deterministic.items():
@@ -489,10 +492,42 @@ def judge_report(
     return lines
 
 
+def save_results(
+    results: Sequence[QuestionResult], output_dir: Path, label: str
+) -> Path:
+    """The run's full results as JSONL, one line per question; never overwrites."""
+    path = output_dir / f"{label}.jsonl"
+    write_jsonl(path, (json.dumps(result_record(r)) for r in results))
+    return path
+
+
+def log_judged_run(
+    run: JudgedRun,
+    summary: Mapping[str, float],
+    costs: Mapping[str, MetricCost],
+    tracker: UsageTracker,
+    results_path: Path,
+) -> None:
+    """Everything a judged run logs to the active MLflow run (after the paid work)."""
+    questions = len(run.results)
+    mlflow.log_metrics(tracker.summary())
+    mlflow.log_metrics(phase_metrics("answer", run.answer_usage, questions))
+    mlflow.log_metrics(phase_metrics("judge", run.judge_usage, questions))
+    mlflow.log_metrics(metric_cost_metrics(costs))
+    mlflow.log_metrics(dict(summary))
+    mlflow.log_artifact(str(results_path))
+    mlflow.log_table(question_rows(run.results), artifact_file="questions.json")
+    for result in run.results:
+        log_question_feedback(run.trace_ids[result.answer.sample.id], result)
+
+
 def judge(args: argparse.Namespace, api_key: str) -> int:
     # Free steps that can fail come first, before any paid request.
     samples = load_datasets(args.dataset)
     collection = direct.get_indexed_collection()  # refuses a missing or stale index
+    label = f"judge-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
+    if (RESULTS_DIR / f"{label}.jsonl").exists():
+        raise FileExistsError(f"Results for {label} already exist.")
     tracker = UsageTracker(PRICES, budget_usd=args.budget)
     with mlflow_server() as server:
         start_tracking(server.uri)  # before any client exists, so calls are traced
@@ -511,6 +546,7 @@ def judge(args: argparse.Namespace, api_key: str) -> int:
                     "datasets": ", ".join(path.name for path in args.dataset),
                     "questions": len(samples),
                     "latency_note": LATENCY_LABEL,
+                    "output_label": label,
                 }
             )
             try:
@@ -525,15 +561,19 @@ def judge(args: argparse.Namespace, api_key: str) -> int:
                     print(f"  {line}")
                 return 1
             summary = summarize(run.results)
-            mlflow.log_metrics(tracker.summary())
-            mlflow.log_metrics(phase_metrics("answer", run.answer_usage, len(samples)))
-            mlflow.log_metrics(phase_metrics("judge", run.judge_usage, len(samples)))
             costs = metric_costs(tracker, run.results)
-            mlflow.log_metrics(metric_cost_metrics(costs))
-            mlflow.log_metrics(summary)
-            mlflow.log_table(question_rows(run.results), artifact_file="questions.json")
-            for result in run.results:
-                log_question_feedback(run.trace_ids[result.answer.sample.id], result)
+            # The paid results go to disk first: whatever happens while logging,
+            # they're kept.
+            results_path = save_results(run.results, RESULTS_DIR, label)
+            print(f"results written: {results_path}")
+            try:
+                log_judged_run(run, summary, costs, tracker, results_path)
+            except Exception:
+                print(
+                    f"MLflow logging failed; the results are kept in {results_path}",
+                    file=sys.stderr,
+                )
+                raise
 
     for line in judge_report(run, summary, costs):
         print(line)

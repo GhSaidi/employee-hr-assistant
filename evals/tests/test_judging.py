@@ -434,7 +434,7 @@ def test_summary_has_retrieval_citations_and_latency() -> None:
     summary = judging.summarize(results())
 
     # Both answerable questions have their page (page 1) at rank 1.
-    assert summary["retrieval.hit@1"] == 1.0
+    assert summary["retrieval.hit_at_1"] == 1.0
     assert summary["retrieval.mrr"] == 1.0
     assert summary["citations.answers_with_citations"] == 3
     # Placement only for answered questions: both are one cited sentence.
@@ -460,7 +460,8 @@ def test_question_rows_have_one_row_per_question() -> None:
     assert rows["id"] == ["ragas-001", "ragas-002", "claude-001", "claude-002"]
     assert rows["refused"] == [False, True, True, False]
     assert rows["errors"][0] == "answer_correctness: failed: ValueError: x"
-    assert rows[f"recall@{APP_TOP_K}"][2] is None  # no labels for unanswerable
+    assert rows[judging.APP_RECALL][2] is None  # no labels for unanswerable
+    assert judging.APP_RECALL == f"recall_at_{APP_TOP_K}"
 
 
 # --- the judge command -----------------------------------------------------------

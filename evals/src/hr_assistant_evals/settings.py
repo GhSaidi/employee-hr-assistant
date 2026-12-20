@@ -92,6 +92,10 @@ PILOT_TESTSET_SIZE = 10
 # Questions written by hand (not generated), e.g. out-of-scope and adversarial ones.
 HANDWRITTEN_DIR = DATASETS_DIR / "handwritten"
 
+# Each judged run's full results, one JSON line per question (git-ignored). Written
+# before anything is logged to MLflow, so a logging failure can't lose paid results.
+RESULTS_DIR = EVALS_DIR / "results"
+
 # The answer step retrieves exactly what the app retrieves.
 APP_TOP_K = direct.TOP_K
 # Metrics are reported at these K
