@@ -137,7 +137,7 @@ async def run_check(tracker: UsageTracker, api_key: str) -> dict[str, str]:
             if budget is error:
                 raise  # fail closed: the budget stops the whole check
             if budget is not None:
-                # Wrapped by a library: raise our error, with the wrapper as cause.
+                # Wrapped by a library: raise BudgetExceededError, with the wrapper as cause.
                 raise BudgetExceededError(str(budget)) from error
             results[model] = failure_text(
                 error

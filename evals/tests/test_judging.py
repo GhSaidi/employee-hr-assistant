@@ -228,11 +228,11 @@ def test_refusal_verdict_goes_through_the_judge() -> None:
         content='{"reason": "It says it cannot find it.", "value": "refused"}'
     )
     llm, metrics = offline_judge(fake)
-    # Braces in untrusted text must not break Ragas' str.format of the prompt.
+    # Braces in untrusted text must not break the str.format of the prompt.
     question = "What is the {mileage} rate?"
 
     result = asyncio.run(
-        metrics.refusal.ascore(  # pyright: ignore[reportUnknownMemberType]  # Ragas: ascore(**kwargs) untyped
+        metrics.refusal.ascore(
             llm=llm, question=question, response="I cannot find that."
         )
     )
@@ -241,6 +241,29 @@ def test_refusal_verdict_goes_through_the_judge() -> None:
         value=judging.REFUSED, reason="It says it cannot find it."
     )
     assert question in str(fake.last(JUDGE_MODEL)["messages"])
+
+
+def test_refusal_verdict_is_stored_in_the_disk_cache(tmp_path: Path) -> None:
+    """The judge runs with Ragas' disk cache, which pickles each answer after the
+    paid call. Ragas' DiscreteMetric failed there (2026-12-20): every verdict was
+    paid for and thrown away."""
+    fake = FakeOpenAI(content='{"reason": "Declines.", "value": "refused"}')
+    llm = clients.judge_llm(
+        tracker(), api_key=FAKE_KEY, transport=fake.transport(), cache_dir=tmp_path
+    )
+    refusal = judging.judge_metrics(
+        llm, clients.judge_embeddings(tracker(), api_key=FAKE_KEY)
+    ).refusal
+
+    def verdict() -> MetricResult:
+        return asyncio.run(
+            refusal.ascore(llm=llm, question="Mileage rate?", response="Not found.")
+        )
+
+    first, second = verdict(), verdict()
+
+    assert first.value == second.value == judging.REFUSED
+    assert len(fake.requests) == 1  # the second verdict came from the cache
 
 
 # --- running the judge phase -----------------------------------------------------

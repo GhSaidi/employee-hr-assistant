@@ -211,7 +211,7 @@ type GeneratorPlan = list[tuple[BaseSynthesizer[Any], float]]
 def question_plan(graph: KnowledgeGraph, llm: BaseRagasLLM) -> GeneratorPlan:
     """Ragas' default question generators that can work on this graph (free, local).
 
-    Computed here and handed to Ragas, so the plan we report is the one it uses.
+    Computed here and handed to Ragas, so the reported plan is the one it uses.
     """
     return cast(GeneratorPlan, default_query_distribution(llm, graph))
 

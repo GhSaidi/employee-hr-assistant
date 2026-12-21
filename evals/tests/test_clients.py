@@ -133,7 +133,8 @@ def test_generator_wrappers_keep_our_limits_not_ragas_defaults() -> None:
     assert_our_limits(embeddings.run_config)
     # Ragas modifies the config it receives, so each wrapper needs its own.
     assert llm.run_config is not embeddings.run_config
-    # Ragas copies the timeout into the LangChain model, overriding ours otherwise.
+    # Ragas copies the timeout into the LangChain model, overriding REQUEST_TIMEOUT_S
+    # otherwise.
     assert llm.langchain_llm.request_timeout == clients.REQUEST_TIMEOUT_S  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # ChatOpenAI attribute, typed as BaseLanguageModel
 
 
@@ -236,7 +237,9 @@ def test_judge_cache_uses_the_settings_it_sends(
     used: list[object] = []
     original = clients.cache_for
 
-    def spy(model: str, request_settings: Mapping[str, object]) -> DiskCacheBackend:
+    def spy(
+        model: str, request_settings: Mapping[str, object], base_dir: Path
+    ) -> DiskCacheBackend:
         used.append(dict(request_settings))
         return original(model, request_settings, tmp_path)
 

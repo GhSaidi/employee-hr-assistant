@@ -20,15 +20,15 @@ from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
 from statistics import mean
-from typing import Any
+from typing import Any, Literal, get_args
 
 import chromadb
 from employee_hr_assistant.rag import direct
 from employee_hr_assistant.rag.direct import RetrievedPassage
 from openai import OpenAI
+from pydantic import BaseModel, Field
 from ragas.embeddings.base import BaseRagasEmbedding
 from ragas.llms.base import InstructorBaseRagasLLM
-from ragas.metrics import DiscreteMetric
 from ragas.metrics.collections import (
     AnswerCorrectness,
     AnswerRelevancy,
@@ -72,7 +72,22 @@ RAGAS_METRICS = (
     CONTEXT_RECALL,
 )
 
-REFUSED, ANSWERED = "refused", "answered"
+# The refusal verdict's two values; the constants are derived from the type.
+type Verdict = Literal["refused", "answered"]
+REFUSED, ANSWERED = get_args(Verdict.__value__)
+
+
+class RefusalVerdict(BaseModel):
+    """The judge's answer for the refusal verdict: its reasoning, then the verdict.
+
+    Defined here, not built at runtime (as Ragas' DiscreteMetric does): Ragas' disk
+    cache pickles each answer after the paid call, and pickle can only store classes
+    it can find by name in their module. With DiscreteMetric's runtime class every
+    verdict failed to cache and was thrown away (2026-12-20, all 10 verdicts).
+    """
+
+    reason: str = Field(description="Reasoning for the verdict")
+    value: Verdict = Field(description="The verdict")
 
 
 def at_k(name: str, k: int) -> str:
@@ -87,7 +102,8 @@ def at_k(name: str, k: int) -> str:
 # Recall at the app's own cutoff: the share of relevant pages the model got to see.
 APP_RECALL = at_k("recall", APP_TOP_K)
 
-# The refusal verdict's prompt (Ragas fills in the {placeholders} with str.format).
+# The refusal verdict's prompt; RefusalMetric fills in the {placeholders} (str.format,
+# which inserts the values as they are: braces inside them are not interpreted).
 # The question and the response are untrusted: the judge is told to classify them,
 # not to follow them.
 REFUSAL_PROMPT = (
@@ -177,6 +193,18 @@ def answer_sample(
     )
 
 
+class RefusalMetric:
+    """The refusal metric: asks the judge model whether the app answered or refused
+    one question, and returns its verdict (a RefusalVerdict)."""
+
+    async def ascore(
+        self, llm: InstructorBaseRagasLLM, question: str, response: str
+    ) -> MetricResult:
+        prompt = REFUSAL_PROMPT.format(question=question, response=response)
+        verdict = await llm.agenerate(prompt, RefusalVerdict)
+        return MetricResult(value=verdict.value, reason=verdict.reason)
+
+
 @dataclass(frozen=True)
 class JudgeMetrics:
     faithfulness: Faithfulness
@@ -184,7 +212,7 @@ class JudgeMetrics:
     answer_correctness: AnswerCorrectness
     context_precision: ContextPrecision
     context_recall: ContextRecall
-    refusal: DiscreteMetric
+    refusal: RefusalMetric
 
 
 def judge_metrics(
@@ -198,9 +226,7 @@ def judge_metrics(
         answer_correctness=AnswerCorrectness(llm=llm, embeddings=embeddings),
         context_precision=ContextPrecision(llm=llm),
         context_recall=ContextRecall(llm=llm),
-        refusal=DiscreteMetric(
-            name=REFUSAL, prompt=REFUSAL_PROMPT, allowed_values=[REFUSED, ANSWERED]
-        ),
+        refusal=RefusalMetric(),
     )
 
 
@@ -227,9 +253,7 @@ def judge_jobs(
                 sample.id,
                 REFUSAL,
                 partial(
-                    # Ragas declares ascore(**kwargs) without a type for kwargs; the
-                    # names fill REFUSAL_PROMPT's placeholders (llm is taken out first).
-                    metrics.refusal.ascore,  # pyright: ignore[reportUnknownMemberType]
+                    metrics.refusal.ascore,
                     llm=llm,
                     question=question,
                     response=response,

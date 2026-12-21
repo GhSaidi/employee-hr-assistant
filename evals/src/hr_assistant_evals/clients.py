@@ -56,7 +56,7 @@ REQUEST_TIMEOUT_S = 120  # reasoning models can think for a while
 
 
 def ragas_run_config() -> RunConfig:
-    """A new Ragas run config with our limits, for one wrapper or one call.
+    """A new Ragas run config with the limits from settings, for one wrapper or call.
 
     Always a new object: Ragas' LangChain wrappers modify the config they receive
     (they set exception_types and copy the timeout into the LangChain model).
@@ -65,7 +65,7 @@ def ragas_run_config() -> RunConfig:
     defaults (10 attempts, 60 s waits, 180 s timeout).
 
     Only RateLimitError is retried here (Ragas forces that for OpenAI models too).
-    Every other error stops the call, including our BudgetExceededError. The OpenAI
+    Every other error stops the call, including BudgetExceededError. The OpenAI
     SDK below already retries temporary errors (429, 5xx, timeouts) twice.
     """
     return RunConfig(
@@ -100,7 +100,7 @@ def evals_api_key(env_file: Path = EVALS_ENV_FILE) -> str:
 
 # The judge's request settings. Ragas detects reasoning models by a whole-number
 # version after "gpt-", so it misses "gpt-6.2-sol" and would send temperature, top_p
-# and max_tokens. We set the parameters ourselves: only the output cap, under the
+# and max_tokens. So the parameters are set here: only the output cap, under the
 # name reasoning models expect.
 JUDGE_REQUEST_SETTINGS: Mapping[str, object] = {
     "max_completion_tokens": MAX_COMPLETION_TOKENS
@@ -165,12 +165,15 @@ def judge_llm(
     use_cache: bool = True,
     api_key: str,
     transport: httpx.AsyncBaseTransport | None = None,
+    cache_dir: Path = RAGAS_CACHE_DIR,  # tests use a temporary folder
 ) -> InstructorLLM:
     client = AsyncOpenAI(
         api_key=api_key,
         http_client=tracker.async_http_client(REQUEST_TIMEOUT_S, transport),
     )
-    cache = cache_for(JUDGE_MODEL, JUDGE_REQUEST_SETTINGS) if use_cache else None
+    cache = (
+        cache_for(JUDGE_MODEL, JUDGE_REQUEST_SETTINGS, cache_dir) if use_cache else None
+    )
     llm = llm_factory(JUDGE_MODEL, client=client, cache=cache)
     if not isinstance(llm, InstructorLLM):
         raise TypeError(f"Unexpected Ragas LLM type: {type(llm).__name__}")
@@ -247,7 +250,7 @@ def generator_llm(
         model=GENERATOR_MODEL,
         max_completion_tokens=MAX_COMPLETION_TOKENS,
         api_key=SecretStr(api_key),  # LangChain's type; shows as ****** if printed
-        # Without our own clients, LangChain would create unmetered ones.
+        # Without these metered clients, LangChain would create unmetered ones.
         http_client=httpx.Client(transport=SyncCallsRefused()),
         http_async_client=tracker.async_http_client(REQUEST_TIMEOUT_S, async_transport),
     )
@@ -282,7 +285,7 @@ def generator_embeddings(
         http_client=tracker.http_client(REQUEST_TIMEOUT_S, transport),
         http_async_client=tracker.async_http_client(REQUEST_TIMEOUT_S, async_transport),
         # Otherwise it downloads tiktoken's tokenizer files (a network call) to
-        # split long texts; our chunks are far below the model's limit.
+        # split long texts; the app's chunks are far below the model's limit.
         check_embedding_ctx_length=False,
     )
     with warnings.catch_warnings():

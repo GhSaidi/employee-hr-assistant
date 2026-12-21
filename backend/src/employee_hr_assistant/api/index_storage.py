@@ -19,7 +19,7 @@ def download_index(bucket: str, key: str, destination: Path) -> None:
     with tarfile.open(archive_path, mode="r:gz") as archive:
         members = archive.getmembers()
 
-        # Our index archive needs only regular files and directories.
+        # The index archive needs only regular files and directories.
         if any(not (member.isfile() or member.isdir()) for member in members):
             raise RuntimeError("Index archive contains unsupported file types.")
 

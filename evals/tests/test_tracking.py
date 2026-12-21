@@ -78,7 +78,7 @@ def test_refuses_an_experiment_created_outside_server_mode(
         tracking.start_tracking(server.uri, "outside-server-mode")
 
 
-# Stand-ins for the start/stop logic: our code is under test there, not MLflow.
+# Stand-ins for the start/stop logic: the code under test there is tracking.py, not MLflow.
 # socketserver.TCPServer, not http.server.HTTPServer: HTTPServer looks up the host's
 # full name at start (socket.getfqdn), which took 35 s on macOS (2026-12-04).
 HEALTH_SERVER = """\

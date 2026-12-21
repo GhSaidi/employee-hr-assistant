@@ -310,8 +310,9 @@ def get_indexed_collection() -> chromadb.Collection:
 
     try:
         # No embedding_function argument: Chroma rebuilds the stored one, which the
-        # check below verifies. Passing ours would make Chroma raise a ValueError
-        # for indexes built before the guard, instead of our RuntimeError.
+        # check below verifies. Passing PrecomputedEmbeddingsOnly would make Chroma
+        # raise a ValueError for indexes built before the guard, instead of the
+        # RuntimeError below.
         collection = chroma_client.get_collection(COLLECTION_NAME)
     except NotFoundError as exc:
         raise RuntimeError("No index found. Run: hr-assistant index") from exc

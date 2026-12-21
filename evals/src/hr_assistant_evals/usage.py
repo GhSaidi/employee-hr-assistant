@@ -1,7 +1,7 @@
 """Token usage, cost and a budget guard for every OpenAI request.
 
 The tracker plugs into the HTTP clients the OpenAI SDK uses, so it sees every
-request, whether it comes from our code, Ragas or LangChain:
+request, whether it comes from this package, Ragas or LangChain:
 - before a request: stop if its model has no price, if it asks for a prompt-cache
   retention without a price, if its model reported cache writes without a write
   price, or if the budget is already spent (fail closed);
@@ -26,7 +26,7 @@ from decimal import Decimal
 from typing import Any, cast
 
 # openai 3.x is built on httpx2 (not httpx): its retries and error handling catch
-# httpx2's exception types, so the clients we hand it must be httpx2 clients.
+# httpx2's exception types, so the clients handed to it must be httpx2 clients.
 import httpx2 as httpx
 from openai import OpenAIError
 
@@ -66,7 +66,7 @@ def find_cause[E: BaseException](error: BaseException, kind: type[E]) -> E | Non
     """Find an error of `kind` in `error`, the errors that caused it, or its group.
 
     Libraries re-raise errors inside their own types: through instructor (the
-    judge), a budget refusal arrives as InstructorRetryException, with our
+    judge), a budget refusal arrives as InstructorRetryException, with
     BudgetExceededError as its cause (checked 2026-12-05). Checking the type alone
     would miss it. An asyncio.TaskGroup reports its tasks' errors as an
     ExceptionGroup, so the errors inside a group are searched too.
@@ -187,7 +187,7 @@ def _retention_settings(value: object) -> Generator[tuple[str, object]]:
 
 
 def check_cache_settings(body: Mapping[str, object]) -> None:
-    """Refuse a request that asks for a cache retention we have no price for."""
+    """Refuse a request that asks for a cache retention without a configured price."""
     for key, value in _retention_settings(dict(body)):
         if value in PRICED_CACHE_TTLS or value == _DEFAULT_RETENTION:
             continue
