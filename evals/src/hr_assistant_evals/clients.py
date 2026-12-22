@@ -106,6 +106,21 @@ JUDGE_REQUEST_SETTINGS: Mapping[str, object] = {
     "max_completion_tokens": MAX_COMPLETION_TOKENS
 }
 
+
+def no_prompt_cache() -> dict[str, object]:
+    """Request fields that keep OpenAI from writing the prompt to its cache.
+
+    OpenAI caches long prompts by default and bills written tokens at 1.25x the
+    input rate. The evaluation prompts are never sent twice (Ragas' disk cache
+    answers repeats), so the writes are never read back: a paid test on 2026-12-22
+    wrote 1,677 of 1,680 input tokens by default and none with this setting
+    (explicit mode without cache breakpoints). Sent as extra body fields, since the
+    OpenAI SDK has no named parameter for it. Not part of the cache fingerprint: it
+    changes the bill, not what an answer says. The app's own requests don't get it.
+    """
+    return {"prompt_cache_options": {"mode": "explicit"}}
+
+
 # Libraries that turn a prompt into the request actually sent; their versions are
 # part of the cache fingerprint.
 REQUEST_LIBRARIES = ("ragas", "instructor", "langchain-openai")
@@ -181,8 +196,13 @@ def judge_llm(
     # nothing Ragas does to it can change the constant. Ragas passes model_args as
     # keyword arguments to instructor's create(), which takes max_retries itself
     # and doesn't send it to OpenAI. It is not part of the cache fingerprint: it
-    # changes how often a failed call is repeated, not what an answer says.
-    llm.model_args = {**JUDGE_REQUEST_SETTINGS, "max_retries": JUDGE_PARSE_RETRIES}
+    # changes how often a failed call is repeated, not what an answer says. Nor is
+    # extra_body (see no_prompt_cache), which the OpenAI SDK merges into the request.
+    llm.model_args = {
+        **JUDGE_REQUEST_SETTINGS,
+        "max_retries": JUDGE_PARSE_RETRIES,
+        "extra_body": no_prompt_cache(),
+    }
     return llm
 
 
@@ -253,6 +273,7 @@ def generator_llm(
         # Without these metered clients, LangChain would create unmetered ones.
         http_client=httpx.Client(transport=SyncCallsRefused()),
         http_async_client=tracker.async_http_client(REQUEST_TIMEOUT_S, async_transport),
+        extra_body=no_prompt_cache(),  # not in the cache fingerprint (see there)
     )
     request_settings = {
         "max_completion_tokens": MAX_COMPLETION_TOKENS,

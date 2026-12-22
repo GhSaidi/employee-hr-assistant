@@ -60,6 +60,8 @@ def test_judge_sends_only_its_request_settings() -> None:
     sent = {key: request.get(key) for key in clients.JUDGE_REQUEST_SETTINGS}
     assert sent == clients.JUDGE_REQUEST_SETTINGS  # the dict the cache folder uses
     assert usage.usage_by_model[JUDGE_MODEL].input_tokens == 100
+    # No prompt-cache writes: the field reaches the request body itself.
+    assert request["prompt_cache_options"] == {"mode": "explicit"}
 
 
 def test_generator_sends_no_temperature() -> None:
@@ -75,6 +77,7 @@ def test_generator_sends_no_temperature() -> None:
     assert request["max_completion_tokens"] == MAX_COMPLETION_TOKENS
     assert {"temperature", "top_p", "max_tokens"}.isdisjoint(request)
     assert usage.usage_by_model[GENERATOR_MODEL].output_tokens == 20
+    assert request["prompt_cache_options"] == {"mode": "explicit"}  # no cache writes
 
 
 def test_generator_refuses_sync_requests_before_sending() -> None:
@@ -307,6 +310,8 @@ def test_check_reports_ok_for_every_model(monkeypatch: pytest.MonkeyPatch) -> No
     # The app model is called like the app calls it: the Responses API.
     assert fake.paths[-1].endswith("/responses")
     assert fake.last(APP_MODEL)["store"] is False
+    # The app is what's measured: its requests stay as in production.
+    assert "prompt_cache_options" not in fake.last(APP_MODEL)
 
 
 def test_app_client_is_metered_with_the_evals_key() -> None:
