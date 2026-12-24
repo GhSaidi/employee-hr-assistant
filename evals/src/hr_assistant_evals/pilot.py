@@ -1,4 +1,5 @@
-"""Pilot runs, to measure real token usage and cost before full runs.
+"""Pilot runs, to measure real token usage and cost before full runs, and the full
+question generation (generate --all-sources).
 
 Run from the repository root (the app reads its paths from there):
     env -u VIRTUAL_ENV UV_PROJECT_ENVIRONMENT=venv \
@@ -9,7 +10,8 @@ Commands:
     check     one small call per model: confirms the model settings are accepted
               and records what each call costs (well under $0.05 in total).
     generate  candidate questions from a few PDFs (--budget required), to measure
-              the cost per chunk and per question; writes evals/datasets/candidates/.
+              the cost per chunk and per question; with --all-sources, from every
+              PDF in the index (the full set); writes evals/datasets/candidates/.
     judge     the app answers the questions of --dataset files, then the judge
               scores them (--budget required); to measure the cost per question.
     ui        runs the local MLflow server to browse results, until Ctrl+C.
@@ -248,6 +250,12 @@ def generator_lines(result: GenerationResult) -> list[str]:
             f"  {name}: planned {result.planned.get(name, 0)}, generated "
             f"{generated.get(name, 0)}, accepted {accepted.get(name, 0)}"
         )
+    relabelled = result.relabelled()
+    if relabelled:
+        lines.append(
+            f"  relabelled single-hop (multi-hop from one passage): {len(relabelled)}"
+            f" ({', '.join(relabelled)})"
+        )
     return lines
 
 
@@ -258,6 +266,7 @@ def generator_summary(result: GenerationResult) -> dict[str, object]:
         "planned": dict(result.planned),
         "generated": result.generated_by(),
         "accepted": result.accepted_by(),
+        "relabelled_single_hop": result.relabelled(),
         "generator_of": dict(result.generator_of),
     }
 
@@ -267,6 +276,7 @@ def generator_metrics(result: GenerationResult) -> dict[str, float]:
         "questions.requested": result.requested,
         "questions.planned": sum(result.planned.values()),
         "questions.generated": result.generated,
+        "questions.relabelled_single_hop": len(result.relabelled()),
     }
     for kind, counts in (
         ("planned", result.planned),
@@ -290,15 +300,37 @@ def run_generate(
     return run_generation(chunks, llm, embeddings, tracker, size, graph_only)
 
 
+def generation_sources(
+    index_chunks: Sequence[Chunk], requested: Sequence[str] | None, all_sources: bool
+) -> list[str]:
+    """The PDFs to generate from: every source in the index (--all-sources), the
+    requested ones, or the pilot's."""
+    if all_sources:
+        return sorted({chunk.source for chunk in index_chunks})
+    return list(requested or PILOT_SOURCES)
+
+
+def generation_names(
+    all_sources: bool, graph_only: bool, now: datetime
+) -> tuple[str, str]:
+    """Output label and MLflow run name: "full-..." for every source, else "pilot-..."."""
+    scope = "full" if all_sources else "pilot"
+    run_name = f"{scope}-graph-only" if graph_only else f"{scope}-generate"
+    return f"{scope}-{now:%Y%m%dT%H%M%SZ}", run_name
+
+
 def generate(args: argparse.Namespace, api_key: str) -> int:
     # Free steps that can fail come first, before any paid request.
     prepare_tokenizer()
-    chunks = select_chunks(read_index_chunks(), args.source)
-    label = f"pilot-{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
+    index_chunks = read_index_chunks()
+    sources = generation_sources(index_chunks, args.source, args.all_sources)
+    chunks = select_chunks(index_chunks, sources)
+    label, run_name = generation_names(
+        args.all_sources, args.graph_only, datetime.now(UTC)
+    )
     tracker = UsageTracker(PRICES, budget_usd=args.budget)
     with mlflow_server() as server:
         start_tracking(server.uri)  # before any client exists, so calls are traced
-        run_name = "pilot-graph-only" if args.graph_only else "pilot-generate"
         with mlflow.start_run(run_name=run_name):
             mlflow.log_params(
                 {
@@ -308,7 +340,8 @@ def generate(args: argparse.Namespace, api_key: str) -> int:
                     "ragas_max_workers": RAGAS_MAX_WORKERS,
                     "ragas_max_attempts": RAGAS_MAX_ATTEMPTS,
                     "budget_usd": str(args.budget),
-                    "sources": ", ".join(sorted(args.source)),
+                    "sources": ", ".join(sorted(sources)),
+                    "all_sources": args.all_sources,
                     "chunks": len(chunks),
                     "testset_size": args.size,
                     "graph_only": args.graph_only,
@@ -637,7 +670,7 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument(
         "--budget", type=budget_usd, default=Decimal("0.05"), help="USD, default 0.05"
     )
-    gen = commands.add_parser("generate", help="candidate questions from a few PDFs")
+    gen = commands.add_parser("generate", help="candidate questions from the PDFs")
     gen.add_argument("--budget", type=budget_usd, required=True, help="USD")
     gen.add_argument("--size", type=positive_int, default=PILOT_TESTSET_SIZE)
     gen.add_argument(
@@ -645,10 +678,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="stop after the knowledge graph (e.g. to check that the cache is used)",
     )
-    gen.add_argument(
+    scope = gen.add_mutually_exclusive_group()
+    scope.add_argument(
         "--source",
         action="append",
         help=f"PDF file name, repeatable (default: {', '.join(PILOT_SOURCES)})",
+    )
+    scope.add_argument(
+        "--all-sources",
+        action="store_true",
+        help='every PDF in the index; output and run named "full-..."',
     )
     jud = commands.add_parser("judge", help="the app answers, the judge scores")
     jud.add_argument("--budget", type=budget_usd, required=True, help="USD")
@@ -673,7 +712,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {error}", file=sys.stderr)
         return 2
     if args.command == "generate":
-        args.source = args.source or list(PILOT_SOURCES)
         return generate(args, api_key)
     if args.command == "judge":
         return judge(args, api_key)

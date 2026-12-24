@@ -3,10 +3,12 @@
 Steps, in this order:
 1. Load tiktoken's encoding (prepare_tokenizer), before any paid request.
 2. Read the chunks from the app's Chroma index (free: nothing is embedded).
-3. Build a knowledge graph from them: a summary, themes and entities per chunk
-   (3 generator calls), plus an embedding of each summary.
+3. Build a knowledge graph from them, in spread order (spread_order): a summary,
+   themes and entities per chunk (3 generator calls), plus an embedding of each
+   summary.
 4. Generate questions with reference answers from the graph.
-5. Map each question back to the pages it came from, for the dataset's labels.
+5. Map each question back to the pages it came from, for the dataset's labels,
+   and label a multi-hop question built from one passage as single-hop.
 
 The graph phase and the question phase are metered separately (UsageTracker.since),
 so a pilot gives the cost per chunk and the cost per question.
@@ -156,6 +158,29 @@ def select_chunks(chunks: Sequence[Chunk], sources: Collection[str]) -> list[Chu
     return selected
 
 
+def spread_order(chunks: Sequence[Chunk]) -> list[Chunk]:
+    """The chunks interleaved so that every first part of the list covers each
+    document in proportion to its size, spread across its pages.
+
+    Ragas' single-hop generator takes one question per chunk in graph order and
+    stops once it has enough (ragas 0.4.3, single_hop/specific.py), and builds its
+    personas from the first chunks (persona.py). In page order, the first
+    documents would get every single-hop question. Each chunk is placed at its
+    relative position in its own document ((rank + 0.5) / chunks in the document),
+    so the order is deterministic: the same chunks always give the same order.
+    """
+    by_source: dict[str, list[Chunk]] = {}
+    for chunk in sorted(chunks, key=lambda c: (c.source, c.page, c.number)):
+        by_source.setdefault(chunk.source, []).append(chunk)
+    positioned = [
+        ((rank + 0.5) / len(document), source, chunk)
+        for source, document in by_source.items()
+        for rank, chunk in enumerate(document)
+    ]
+    positioned.sort(key=lambda item: (item[0], item[1]))
+    return [chunk for _, _, chunk in positioned]
+
+
 def page_index(chunks: Sequence[Chunk]) -> dict[str, PageRef]:
     """Each chunk text's page. Fails if one text appears on two pages (ambiguous)."""
     pages: dict[str, PageRef] = {}
@@ -249,14 +274,38 @@ def generate_testset(
     return testset
 
 
+def segment_text(context: str) -> str:
+    """A reference context without its "<N-hop>" prefix: the chunk's own text."""
+    prefix = HOP_PREFIX.match(context)
+    return context[prefix.end() :] if prefix else context
+
+
+def question_type_of(synthesizer: str, contexts: Sequence[str]) -> QuestionType:
+    """The question's type: its generator's, except for a multi-hop question built
+    from a single passage, which is single-hop.
+
+    Ragas' multi-hop generators can return such questions (seen in the pilot:
+    only a "<1-hop>" context). Passages are counted, not pages: a question that
+    needs two chunks of the same page is still multi-hop. The generator stays
+    recorded per sample (GenerationResult.generator_of).
+    """
+    question_type = QUESTION_TYPES.get(synthesizer)
+    if question_type is None:
+        raise ValueError(f"Unknown synthesizer {synthesizer!r}")
+    if (
+        question_type is QuestionType.MULTI_HOP
+        and len(set(map(segment_text, contexts))) < 2
+    ):
+        return QuestionType.SINGLE_HOP
+    return question_type
+
+
 def relevant_pages(
     contexts: Sequence[str], pages: Mapping[str, PageRef]
 ) -> tuple[PageRef, ...]:
     """The pages of a question's reference contexts, in order, without repeats."""
     found: list[PageRef] = []
-    for context in contexts:
-        prefix = HOP_PREFIX.match(context)
-        text = context[prefix.end() :] if prefix else context
+    for text in map(segment_text, contexts):
         page = pages.get(text)
         if page is None:
             raise ValueError(f"Reference context not in the chunks: {text[:80]!r}")
@@ -277,15 +326,13 @@ def candidate(
     pages: Mapping[str, PageRef],
 ) -> EvalSample:
     """One generated question as a dataset sample; ValueError if it can't be one."""
-    question_type = QUESTION_TYPES.get(synthesizer)
-    if question_type is None:
-        raise ValueError(f"Unknown synthesizer {synthesizer!r}")
+    contexts = sample.reference_contexts or []
     return EvalSample(
         id=sample_id(number),
         question=sample.user_input or "",
-        question_type=question_type,
+        question_type=question_type_of(synthesizer, contexts),
         reference_answer=sample.reference,
-        relevant_pages=relevant_pages(sample.reference_contexts or [], pages),
+        relevant_pages=relevant_pages(contexts, pages),
         provenance=PROVENANCE,
     )
 
@@ -337,6 +384,15 @@ class GenerationResult:
     def accepted_by(self) -> dict[str, int]:
         return dict(Counter(self.generator_of[c.id] for c in self.candidates))
 
+    def relabelled(self) -> list[str]:
+        """Ids of accepted candidates whose type differs from their generator's
+        (multi-hop questions built from one passage, see question_type_of)."""
+        return [
+            c.id
+            for c in self.candidates
+            if QUESTION_TYPES.get(self.generator_of[c.id]) != c.question_type
+        ]
+
 
 def run_generation(
     chunks: Sequence[Chunk],
@@ -353,7 +409,7 @@ def run_generation(
     have no generator usage, only the summary embeddings (not cached).
     """
     pages = page_index(chunks)  # before paying: fails if the labels would be ambiguous
-    graph = knowledge_graph(chunks)
+    graph = knowledge_graph(spread_order(chunks))
 
     start = tracker.snapshot()
     enrich(graph, llm, embeddings, ragas_run_config())

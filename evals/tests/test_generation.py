@@ -1,4 +1,5 @@
 import os
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from hr_assistant_evals.settings import (
     EMBEDDING_MODEL,
     EVALS_API_KEY_VARIABLE,
     GENERATOR_MODEL,
+    PILOT_SOURCES,
     PRICES,
 )
 from hr_assistant_evals.usage import PhaseUsage, UsageTracker
@@ -69,6 +71,71 @@ def test_generate_loads_the_tokenizer_before_anything_is_paid(
 def test_generate_requires_a_budget() -> None:
     with pytest.raises(SystemExit):
         pilot.main(["generate"])
+
+
+def test_all_sources_and_source_exclude_each_other(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit):
+        pilot.main(["generate", "--budget", "1", "--all-sources", "--source", LEAVE])
+
+    assert "not allowed with argument --all-sources" in capsys.readouterr().err
+
+
+def test_generation_sources() -> None:
+    index = [chunk("x", LEAVE), chunk("y", HOLIDAYS), chunk("z", HOLIDAYS, 2)]
+
+    # Every source in the index, not a list kept by hand.
+    assert pilot.generation_sources(index, None, all_sources=True) == [
+        HOLIDAYS,
+        LEAVE,
+    ]
+    assert pilot.generation_sources(index, [LEAVE], all_sources=False) == [LEAVE]
+    assert pilot.generation_sources(index, None, all_sources=False) == list(
+        PILOT_SOURCES
+    )
+
+
+def test_full_runs_are_named_full() -> None:
+    now = datetime(2026, 12, 23, 9, 5, 7, tzinfo=UTC)
+
+    assert pilot.generation_names(True, False, now) == (
+        "full-20261223T090507Z",
+        "full-generate",
+    )
+    assert pilot.generation_names(True, True, now)[1] == "full-graph-only"
+    assert pilot.generation_names(False, False, now) == (
+        "pilot-20261223T090507Z",
+        "pilot-generate",
+    )
+
+
+def test_all_sources_selects_every_pdf_in_the_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(EVALS_API_KEY_VARIABLE, "test-key-not-real")
+    index = [chunk("x", LEAVE), chunk("y", HOLIDAYS), chunk("z", "other.pdf")]
+    selected: list[str] = []
+
+    class Stop(Exception):
+        pass
+
+    def select(chunks: list[Chunk], sources: list[str]) -> list[Chunk]:
+        selected.extend(sources)
+        return generation.select_chunks(chunks, sources)
+
+    def stop() -> None:
+        raise Stop  # the free steps are done; nothing paid starts
+
+    monkeypatch.setattr(pilot, "prepare_tokenizer", lambda: None)
+    monkeypatch.setattr(pilot, "read_index_chunks", lambda: index)
+    monkeypatch.setattr(pilot, "select_chunks", select)
+    monkeypatch.setattr(pilot, "mlflow_server", stop)
+
+    with pytest.raises(Stop):
+        pilot.main(["generate", "--budget", "1", "--all-sources"])
+
+    assert selected == [HOLIDAYS, LEAVE, "other.pdf"]
 
 
 # --- chunks ---------------------------------------------------------------------
@@ -126,6 +193,55 @@ def test_select_chunks_keeps_only_the_requested_sources() -> None:
 def test_unknown_source_is_refused() -> None:
     with pytest.raises(ValueError, match="typo.pdf"):
         generation.select_chunks([chunk("x")], [HOLIDAYS, "typo.pdf"])
+
+
+def test_spread_order_covers_every_document_in_proportion() -> None:
+    big = [chunk(f"h{n}", HOLIDAYS, page=n, number=1) for n in range(1, 7)]
+    small = [chunk(f"l{n}", LEAVE, page=n, number=1) for n in range(1, 3)]
+
+    order = generation.spread_order(small + big[::-1])  # input order doesn't matter
+
+    # Each chunk at (rank + 0.5) / document size: h1 .08, h2 .25, l1 .25, h3 .42,
+    # h4 .58, h5 .75, l2 .75, h6 .92 (ties by source name).
+    assert [c.text for c in order] == ["h1", "h2", "l1", "h3", "h4", "h5", "l2", "h6"]
+    assert generation.spread_order(order) == order  # deterministic
+
+
+def test_spread_order_keeps_pages_and_chunks_in_order_within_a_document() -> None:
+    chunks = [chunk("p2c1", page=2), chunk("p1c2", number=2), chunk("p1c1")]
+
+    assert [c.text for c in generation.spread_order(chunks)] == [
+        "p1c1",
+        "p1c2",
+        "p2c1",
+    ]
+
+
+def test_graph_is_built_in_spread_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Ragas' single-hop generator takes one question per chunk in graph order and
+    # stops when it has enough: in page order the first document would get them all.
+    texts: list[str] = []
+
+    def enrich(graph: KnowledgeGraph, *args: object) -> None:
+        for node in graph.nodes:
+            texts.append(str(node.get_property("page_content")))
+
+    monkeypatch.setattr(generation, "enrich", enrich)
+    chunks = [chunk(f"h{n}", HOLIDAYS, page=n) for n in (1, 2, 3)] + [
+        chunk("l1", LEAVE)
+    ]
+
+    generation.run_generation(
+        chunks,
+        None,  # pyright: ignore[reportArgumentType]  # models unused: the paid steps are replaced
+        None,  # pyright: ignore[reportArgumentType]
+        UsageTracker(PRICES, budget_usd=Decimal("1")),
+        size=1,
+        graph_only=True,
+    )
+
+    # Positions h1 .17, h2 .5, l1 .5, h3 .83; page order would be h1, h2, h3, l1.
+    assert texts == ["h1", "h2", "l1", "h3"]
 
 
 def test_same_text_on_two_pages_is_refused() -> None:
@@ -242,6 +358,69 @@ def test_candidates_are_labelled_and_bad_samples_kept_aside() -> None:
     assert [row["number"] for row in rejected] == [3, 4]
     assert "not in the chunks" in str(rejected[0]["error"])
     assert "reference_answer" in str(rejected[1]["error"])
+
+
+def test_multi_hop_question_from_one_passage_is_single_hop() -> None:
+    pages = {**PAGES, "more holiday text": PageRef(source=HOLIDAYS, page=1)}
+    testset = testset_schema.Testset(
+        samples=[
+            # Only one passage (as Ragas returned for pilot question ragas-007).
+            generated("One?", "Yes.", ["<1-hop>\n\nleave text"], MULTI_HOP),
+            # The same passage twice is still one passage.
+            generated(
+                "Twice?",
+                "Yes.",
+                ["<1-hop>\n\nleave text", "<2-hop>\n\nleave text"],
+                MULTI_HOP,
+            ),
+            # Two passages of the same page: multi-hop, though one page.
+            generated(
+                "Same page?",
+                "Yes.",
+                ["<1-hop>\n\nholiday text", "<2-hop>\n\nmore holiday text"],
+                MULTI_HOP,
+            ),
+        ]
+    )
+
+    accepted, rejected = generation.candidates_from(testset, pages)
+
+    assert rejected == []
+    assert [s.question_type for s in accepted] == [
+        QuestionType.SINGLE_HOP,
+        QuestionType.SINGLE_HOP,
+        QuestionType.MULTI_HOP,
+    ]
+    assert accepted[2].relevant_pages == (PageRef(source=HOLIDAYS, page=1),)
+
+
+def test_relabelled_questions_are_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_graph(*args: object) -> None:
+        pass
+
+    def generate(*args: object) -> testset_schema.Testset:
+        return testset_schema.Testset(
+            samples=[
+                generated("One?", "Yes.", ["<1-hop>\n\nleave text"], MULTI_HOP),
+                generated("Holidays?", "Ten.", ["holiday text"], SINGLE_HOP),
+            ]
+        )
+
+    monkeypatch.setattr(generation, "enrich", no_graph)
+    monkeypatch.setattr(generation, "question_plan", fake_plan)
+    monkeypatch.setattr(generation, "generate_testset", generate)
+    tracker = UsageTracker(PRICES, budget_usd=Decimal("1"))
+    chunks = [chunk("holiday text"), chunk("leave text", LEAVE, 3)]
+
+    result = generation.run_generation(chunks, None, None, tracker, size=2)  # pyright: ignore[reportArgumentType]  # models unused: the paid steps are replaced
+
+    assert result.relabelled() == ["ragas-001"]
+    assert result.accepted_by() == {MULTI_HOP: 1, SINGLE_HOP: 1}  # by generator
+    assert pilot.generator_lines(result)[-1] == (
+        "  relabelled single-hop (multi-hop from one passage): 1 (ragas-001)"
+    )
+    assert pilot.generator_summary(result)["relabelled_single_hop"] == ["ragas-001"]
+    assert pilot.generator_metrics(result)["questions.relabelled_single_hop"] == 1
 
 
 def test_saved_candidates_load_as_a_dataset(tmp_path: Path) -> None:
