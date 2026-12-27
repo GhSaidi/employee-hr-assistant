@@ -113,21 +113,27 @@ class Usage:
     # Written to OpenAI's prompt cache. OpenAI turns the cache on by default and
     # bills written tokens at the write rate instead of the input rate.
     cache_write_tokens: int = 0
+    # Hidden reasoning tokens, a part of output_tokens (billed as output). OpenAI
+    # reports how many a response used, never which reasoning effort it applied, so
+    # these counts are the visible evidence that the effort setting has an effect.
+    reasoning_tokens: int = 0
+    responses: int = 0  # responses that reported usage
+    responses_with_reasoning: int = 0  # of those, the ones with reasoning tokens
 
     def __add__(self, other: "Usage") -> "Usage":
         return Usage(
-            self.input_tokens + other.input_tokens,
-            self.cached_input_tokens + other.cached_input_tokens,
-            self.output_tokens + other.output_tokens,
-            self.cache_write_tokens + other.cache_write_tokens,
+            *(
+                getattr(self, name) + getattr(other, name)
+                for name in self.__dataclass_fields__
+            )
         )
 
     def __sub__(self, other: "Usage") -> "Usage":
         return Usage(
-            self.input_tokens - other.input_tokens,
-            self.cached_input_tokens - other.cached_input_tokens,
-            self.output_tokens - other.output_tokens,
-            self.cache_write_tokens - other.cache_write_tokens,
+            *(
+                getattr(self, name) - getattr(other, name)
+                for name in self.__dataclass_fields__
+            )
         )
 
 
@@ -154,6 +160,12 @@ def parse_usage(body: Mapping[str, Any]) -> Usage:
     details: Mapping[str, Any] = (
         usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
     )
+    output_details: Mapping[str, Any] = (
+        usage.get("completion_tokens_details")
+        or usage.get("output_tokens_details")
+        or {}
+    )
+    reasoning = int(output_details.get("reasoning_tokens") or 0)
     return Usage(
         input_tokens=int(usage.get("prompt_tokens", usage.get("input_tokens", 0))),
         cached_input_tokens=int(details.get("cached_tokens") or 0),
@@ -161,6 +173,27 @@ def parse_usage(body: Mapping[str, Any]) -> Usage:
             usage.get("completion_tokens", usage.get("output_tokens", 0))
         ),
         cache_write_tokens=int(details.get("cache_write_tokens") or 0),
+        reasoning_tokens=reasoning,
+        responses=1 if usage else 0,
+        responses_with_reasoning=1 if reasoning else 0,
+    )
+
+
+def token_metrics(prefix: str, usage: Usage) -> dict[str, float]:
+    """A model's token counts as MLflow metrics named "<prefix>.<count>"."""
+    return {
+        f"{prefix}.{name}": getattr(usage, name) for name in usage.__dataclass_fields__
+    }
+
+
+def reasoning_text(usage: Usage) -> str:
+    """Reasoning tokens and responses for a terminal line, e.g. " (12 reasoning,
+    in 3 of 5 responses)"; empty without output tokens (embeddings)."""
+    if not usage.output_tokens:
+        return ""
+    return (
+        f" ({usage.reasoning_tokens} reasoning, in {usage.responses_with_reasoning} "
+        f"of {usage.responses} responses)"
     )
 
 
@@ -336,10 +369,7 @@ class UsageTracker:
             "cost_usd_total": float(self.spent_usd),
         }
         for model, usage in self.usage_by_model.items():
-            result[f"{model}.input_tokens"] = usage.input_tokens
-            result[f"{model}.cached_input_tokens"] = usage.cached_input_tokens
-            result[f"{model}.cache_write_tokens"] = usage.cache_write_tokens
-            result[f"{model}.output_tokens"] = usage.output_tokens
+            result.update(token_metrics(model, usage))
             result[f"{model}.cost_usd"] = float(self.cost_of(model))
         result["models_with_unpriced_cache_writes"] = len(self.unpriced_cache_writes)
         return result
@@ -349,7 +379,8 @@ class UsageTracker:
         lines = [
             f"{model}: {usage.input_tokens} input tokens "
             f"({usage.cached_input_tokens} cached, {usage.cache_write_tokens} written "
-            f"to cache), {usage.output_tokens} output tokens, ${self.cost_of(model):f}"
+            f"to cache), {usage.output_tokens} output tokens{reasoning_text(usage)}, "
+            f"${self.cost_of(model):f}"
             + (
                 " (estimate: no cache-write price)"
                 if model in self.unpriced_cache_writes

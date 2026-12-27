@@ -21,6 +21,7 @@ from hr_assistant_evals.settings import (
     EMBEDDING_MODEL,
     EVALS_API_KEY_VARIABLE,
     GENERATOR_MODEL,
+    GENERATOR_REASONING_EFFORT,
     PILOT_SOURCES,
     PRICES,
 )
@@ -353,8 +354,10 @@ def test_candidates_are_labelled_and_bad_samples_kept_aside() -> None:
         ("ragas-002", QuestionType.MULTI_HOP),
     ]
     assert accepted[1].relevant_pages == (PAGES["leave text"], PAGES["holiday text"])
-    # Writer plus model, so each sample names its origin without a lookup.
-    assert {s.provenance for s in accepted} == {f"ragas/{GENERATOR_MODEL}"}
+    # Writer, model and effort, so each sample names its origin without a lookup.
+    assert {s.provenance for s in accepted} == {
+        f"ragas/{GENERATOR_MODEL}@{GENERATOR_REASONING_EFFORT}"
+    }
     assert [row["number"] for row in rejected] == [3, 4]
     assert "not in the chunks" in str(rejected[0]["error"])
     assert "reference_answer" in str(rejected[1]["error"])
@@ -477,7 +480,7 @@ def test_graph_and_questions_are_metered_separately(
     assert pilot.generation_report(result, len(chunks))[:2] == [
         "knowledge graph: 2 chunks, 2 requests, $0.003, $0.0015 per chunk",
         f"  {GENERATOR_MODEL}: 2000 input (0 cached, 0 written to cache), "
-        "200 output tokens",
+        "200 output tokens (0 reasoning, in 0 of 2 responses)",
     ]
 
 
@@ -568,6 +571,9 @@ def test_phase_metrics_show_tokens_per_model() -> None:
         f"graph.{GENERATOR_MODEL}.cached_input_tokens": 0,
         f"graph.{GENERATOR_MODEL}.cache_write_tokens": 0,
         f"graph.{GENERATOR_MODEL}.output_tokens": 100,
+        f"graph.{GENERATOR_MODEL}.reasoning_tokens": 0,
+        f"graph.{GENERATOR_MODEL}.responses": 1,
+        f"graph.{GENERATOR_MODEL}.responses_with_reasoning": 0,
     }
 
 

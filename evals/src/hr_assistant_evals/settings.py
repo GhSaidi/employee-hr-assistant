@@ -38,6 +38,16 @@ APP_MODEL = direct.ANSWER_MODEL
 EMBEDDING_MODEL = direct.EMBEDDING_MODEL
 GENERATOR_MODEL = "gpt-6.1-terra"
 JUDGE_MODEL = "gpt-6.2-sol"
+# Reasoning effort, sent with every generator and judge request and recorded in
+# MLflow and in generated questions' provenance. Set, never left to OpenAI's
+# default: the default is model-dependent, and on 2026-12-25 the documentation
+# didn't settle it for Chat Completions (the gpt-6.1-terra page says "medium", the
+# Chat Completions reference contradicts itself, the gpt-6.2-sol page states none).
+# Runs before 2026-12-26 sent no effort, so their candidates carry none.
+GENERATOR_REASONING_EFFORT = "medium"
+JUDGE_REASONING_EFFORT = "medium"
+# The app's answer step sends no effort (the app's own request, unchanged).
+APP_REASONING_EFFORT = "not sent"
 # Output cap per generator or judge call, hidden reasoning tokens included. It also
 # bounds what a single call can cost.
 MAX_COMPLETION_TOKENS = 4096

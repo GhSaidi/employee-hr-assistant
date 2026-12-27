@@ -31,10 +31,14 @@ def test_parse_usage_of_chat_completions() -> None:
             "prompt_tokens": 100,
             "completion_tokens": 20,
             "prompt_tokens_details": {"cached_tokens": 40},
+            "completion_tokens_details": {"reasoning_tokens": 12},
         }
     }
 
-    assert parse_usage(body) == Usage(100, 40, 20)
+    # Reasoning tokens are part of the 20 output tokens, counted again on their own.
+    assert parse_usage(body) == Usage(
+        100, 40, 20, reasoning_tokens=12, responses=1, responses_with_reasoning=1
+    )
 
 
 def test_parse_usage_of_responses_api() -> None:
@@ -43,17 +47,19 @@ def test_parse_usage_of_responses_api() -> None:
             "input_tokens": 10,
             "output_tokens": 5,
             "input_tokens_details": {"cached_tokens": 2},
+            "output_tokens_details": {"reasoning_tokens": 0},
         }
     }
 
-    assert parse_usage(body) == Usage(10, 2, 5)
+    # A response without reasoning counts as a response, not as one that reasoned.
+    assert parse_usage(body) == Usage(10, 2, 5, responses=1)
 
 
 def test_parse_usage_of_embeddings_and_missing_usage() -> None:
     assert parse_usage({"usage": {"prompt_tokens": 8, "total_tokens": 8}}) == Usage(
-        8, 0, 0
+        8, 0, 0, responses=1
     )
-    assert parse_usage({}) == Usage()
+    assert parse_usage({}) == Usage()  # no usage reported: not counted as a response
 
 
 def test_cost_prices_cached_input_separately() -> None:
@@ -74,9 +80,23 @@ def test_tracker_adds_up_usage_per_model() -> None:
     tracker = UsageTracker(PRICES, budget_usd=Decimal("1"))
 
     tracker.record("judge-model", {"usage": {"prompt_tokens": 1000}})
-    tracker.record("judge-model", {"usage": {"completion_tokens": 100}})
+    tracker.record(
+        "judge-model",
+        {
+            "usage": {
+                "completion_tokens": 100,
+                "completion_tokens_details": {"reasoning_tokens": 60},
+            }
+        },
+    )
 
-    assert tracker.usage_by_model["judge-model"] == Usage(1000, 0, 100)
+    assert tracker.usage_by_model["judge-model"] == Usage(
+        1000, 0, 100, reasoning_tokens=60, responses=2, responses_with_reasoning=1
+    )
+    summary = tracker.summary()
+    assert summary["judge-model.reasoning_tokens"] == 60
+    assert summary["judge-model.responses_with_reasoning"] == 1
+    assert summary["judge-model.responses"] == 2
     assert tracker.requests == 2
     assert tracker.spent_usd == Decimal("0.003")  # 1000*2/1e6 + 100*10/1e6
     assert tracker.summary()["judge-model.cost_usd"] == pytest.approx(0.003)  # float
@@ -91,7 +111,7 @@ def test_report_shows_every_digit() -> None:
     # 3*2/1e6 + 1*10/1e6 = 0.000016; 4 decimals would have printed $0.0000.
     assert tracker.report_lines() == [
         "judge-model: 3 input tokens (0 cached, 0 written to cache), 1 output "
-        "tokens, $0.000016",
+        "tokens (0 reasoning, in 0 of 1 responses), $0.000016",
         "requests: 1, total cost: $0.000016",
     ]
 
@@ -309,7 +329,7 @@ def test_parse_usage_reads_cache_writes_from_both_apis() -> None:
     assert (
         parse_usage(chat)
         == parse_usage(responses)
-        == Usage(input_tokens=1261, cache_write_tokens=1258)
+        == Usage(input_tokens=1261, cache_write_tokens=1258, responses=1)
     )
 
 
@@ -431,8 +451,8 @@ def test_since_measures_one_phase_exactly() -> None:
     phase = tracker.since(start)
 
     assert phase.usage_by_model == {
-        "judge-model": Usage(100, 0, 20),
-        "other-model": Usage(100, 0, 20),
+        "judge-model": Usage(100, 0, 20, responses=1),  # the earlier one subtracted
+        "other-model": Usage(100, 0, 20, responses=1),
     }
     assert phase.requests == 2
     # judge 100 x 2.00 + 20 x 10.00 = 400; other 100 x 1.00 + 20 x 5 = 200 (per 1M)

@@ -75,12 +75,15 @@ from .judging import (
 from .run_context import IdentityError, require_identity
 from .settings import (
     APP_MODEL,
+    APP_REASONING_EFFORT,
     APP_TOP_K,
     CANDIDATES_DIR,
     EMBEDDING_MODEL,
     GENERATOR_MODEL,
+    GENERATOR_REASONING_EFFORT,
     JUDGE_MODEL,
     JUDGE_PARSE_RETRIES,
+    JUDGE_REASONING_EFFORT,
     LATENCY_LABEL,
     MAX_COMPLETION_TOKENS,
     METRIC_DEPTH,
@@ -93,7 +96,14 @@ from .settings import (
     RESULTS_DIR,
 )
 from .tracking import mlflow_server, start_tracking
-from .usage import BudgetExceededError, PhaseUsage, UsageTracker, find_cause
+from .usage import (
+    BudgetExceededError,
+    PhaseUsage,
+    UsageTracker,
+    find_cause,
+    reasoning_text,
+    token_metrics,
+)
 
 __all__ = ["AUTHENTICATION_FAILED"]  # re-exported: what a failed authentication prints
 
@@ -181,10 +191,7 @@ def phase_metrics(name: str, phase: PhaseUsage, count: int) -> dict[str, float]:
     if count:
         metrics[f"{name}.cost_per_item_usd"] = float(phase.cost_usd / count)
     for model, usage in phase.usage_by_model.items():
-        metrics[f"{name}.{model}.input_tokens"] = usage.input_tokens
-        metrics[f"{name}.{model}.cached_input_tokens"] = usage.cached_input_tokens
-        metrics[f"{name}.{model}.cache_write_tokens"] = usage.cache_write_tokens
-        metrics[f"{name}.{model}.output_tokens"] = usage.output_tokens
+        metrics.update(token_metrics(f"{name}.{model}", usage))
     return metrics
 
 
@@ -223,7 +230,7 @@ def generation_report(result: GenerationResult, chunk_count: int) -> list[str]:
         lines.extend(
             f"  {model}: {usage.input_tokens} input ({usage.cached_input_tokens} "
             f"cached, {usage.cache_write_tokens} written to cache), "
-            f"{usage.output_tokens} output tokens"
+            f"{usage.output_tokens} output tokens{reasoning_text(usage)}"
             for model, usage in phase.usage_by_model.items()
         )
     if result.question_usage is None:
@@ -335,6 +342,7 @@ def generate(args: argparse.Namespace, api_key: str) -> int:
             mlflow.log_params(
                 {
                     "generator_model": GENERATOR_MODEL,
+                    "generator_reasoning_effort": GENERATOR_REASONING_EFFORT,
                     "embedding_model": EMBEDDING_MODEL,
                     "max_completion_tokens": MAX_COMPLETION_TOKENS,
                     "ragas_max_workers": RAGAS_MAX_WORKERS,
@@ -513,10 +521,7 @@ def metric_cost_metrics(costs: Mapping[str, MetricCost]) -> dict[str, float]:
         if (per_question := cost.cost_per_question_usd) is not None:
             metrics[f"{prefix}.cost_per_question_usd"] = float(per_question)
         for model, usage in cost.usage_by_model.items():
-            metrics[f"{prefix}.{model}.input_tokens"] = usage.input_tokens
-            metrics[f"{prefix}.{model}.cached_input_tokens"] = usage.cached_input_tokens
-            metrics[f"{prefix}.{model}.cache_write_tokens"] = usage.cache_write_tokens
-            metrics[f"{prefix}.{model}.output_tokens"] = usage.output_tokens
+            metrics.update(token_metrics(f"{prefix}.{model}", usage))
     return metrics
 
 
@@ -595,7 +600,9 @@ def judge(args: argparse.Namespace, api_key: str) -> int:
             mlflow.log_params(
                 {
                     "app_model": APP_MODEL,
+                    "app_reasoning_effort": APP_REASONING_EFFORT,
                     "judge_model": JUDGE_MODEL,
+                    "judge_reasoning_effort": JUDGE_REASONING_EFFORT,
                     "embedding_model": EMBEDDING_MODEL,
                     "max_completion_tokens": MAX_COMPLETION_TOKENS,
                     "judge_parse_retries": JUDGE_PARSE_RETRIES,
@@ -722,8 +729,11 @@ def main(argv: list[str] | None = None) -> int:
             mlflow.log_params(
                 {
                     "app_model": APP_MODEL,
+                    "app_reasoning_effort": APP_REASONING_EFFORT,
                     "judge_model": JUDGE_MODEL,
+                    "judge_reasoning_effort": JUDGE_REASONING_EFFORT,
                     "generator_model": GENERATOR_MODEL,
+                    "generator_reasoning_effort": GENERATOR_REASONING_EFFORT,
                     "embedding_model": EMBEDDING_MODEL,
                     "max_completion_tokens": MAX_COMPLETION_TOKENS,
                     "budget_usd": str(args.budget),

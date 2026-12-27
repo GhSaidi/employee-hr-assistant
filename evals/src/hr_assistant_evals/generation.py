@@ -51,13 +51,14 @@ from ragas.tokenizers import get_default_tokenizer
 
 from .clients import ragas_run_config
 from .dataset import EvalSample, PageRef, QuestionType
-from .settings import GENERATOR_MODEL
+from .settings import GENERATOR_MODEL, GENERATOR_REASONING_EFFORT
 from .usage import PhaseUsage, UsageTracker
 
-# Who wrote a question, plus the model: each sample names its own origin, without a
-# lookup in MLflow. The model is the one generator_llm() is built with.
+# Who wrote a question, plus the model and its reasoning effort: each sample names
+# its own origin, without a lookup in MLflow. Model and effort are the ones
+# generator_llm() is built with.
 WRITER = "ragas"
-PROVENANCE = f"{WRITER}/{GENERATOR_MODEL}"
+PROVENANCE = f"{WRITER}/{GENERATOR_MODEL}@{GENERATOR_REASONING_EFFORT}"
 
 # Ragas' synthesizers, by the name it records on each sample.
 QUESTION_TYPES: Mapping[str, QuestionType] = {

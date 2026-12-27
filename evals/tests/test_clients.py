@@ -20,11 +20,14 @@ from ragas.run_config import RunConfig, add_async_retry
 from hr_assistant_evals import clients, pilot
 from hr_assistant_evals.settings import (
     APP_MODEL,
+    APP_REASONING_EFFORT,
     EMBEDDING_MODEL,
     EVALS_API_KEY_VARIABLE,
     GENERATOR_MODEL,
+    GENERATOR_REASONING_EFFORT,
     JUDGE_MODEL,
     JUDGE_PARSE_RETRIES,
+    JUDGE_REASONING_EFFORT,
     MAX_COMPLETION_TOKENS,
     PRICES,
     RAGAS_MAX_ATTEMPTS,
@@ -59,6 +62,8 @@ def test_judge_sends_only_its_request_settings() -> None:
     assert {"temperature", "top_p", "max_tokens"}.isdisjoint(request)
     sent = {key: request.get(key) for key in clients.JUDGE_REQUEST_SETTINGS}
     assert sent == clients.JUDGE_REQUEST_SETTINGS  # the dict the cache folder uses
+    # Set explicitly, never left to OpenAI's undocumented default.
+    assert request["reasoning_effort"] == JUDGE_REASONING_EFFORT
     assert usage.usage_by_model[JUDGE_MODEL].input_tokens == 100
     # No prompt-cache writes: the field reaches the request body itself.
     assert request["prompt_cache_options"] == {"mode": "explicit"}
@@ -78,6 +83,29 @@ def test_generator_sends_no_temperature() -> None:
     assert {"temperature", "top_p", "max_tokens"}.isdisjoint(request)
     assert usage.usage_by_model[GENERATOR_MODEL].output_tokens == 20
     assert request["prompt_cache_options"] == {"mode": "explicit"}  # no cache writes
+    assert request["reasoning_effort"] == GENERATOR_REASONING_EFFORT
+
+
+def test_generator_cache_uses_its_reasoning_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The effort can change the answers, so a cached answer from another effort
+    # must never be reused: it is part of the cache folder's fingerprint.
+    used: list[dict[str, object]] = []
+    original = clients.cache_for
+
+    def spy(
+        model: str, request_settings: Mapping[str, object], base_dir: Path = tmp_path
+    ) -> DiskCacheBackend:
+        used.append(dict(request_settings))
+        return original(model, request_settings, tmp_path)
+
+    monkeypatch.setattr(clients, "cache_for", spy)
+    clients.generator_llm(
+        tracker(), api_key=FAKE_KEY, async_transport=FakeOpenAI().transport()
+    )
+
+    assert used[0]["reasoning_effort"] == GENERATOR_REASONING_EFFORT
 
 
 def test_generator_refuses_sync_requests_before_sending() -> None:
@@ -312,6 +340,8 @@ def test_check_reports_ok_for_every_model(monkeypatch: pytest.MonkeyPatch) -> No
     assert fake.last(APP_MODEL)["store"] is False
     # The app is what's measured: its requests stay as in production.
     assert "prompt_cache_options" not in fake.last(APP_MODEL)
+    assert {"reasoning", "reasoning_effort"}.isdisjoint(fake.last(APP_MODEL))
+    assert APP_REASONING_EFFORT == "not sent"
 
 
 def test_app_client_is_metered_with_the_evals_key() -> None:

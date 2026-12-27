@@ -42,8 +42,10 @@ from .settings import (
     EVALS_API_KEY_VARIABLE,
     EVALS_ENV_FILE,
     GENERATOR_MODEL,
+    GENERATOR_REASONING_EFFORT,
     JUDGE_MODEL,
     JUDGE_PARSE_RETRIES,
+    JUDGE_REASONING_EFFORT,
     MAX_COMPLETION_TOKENS,
     RAGAS_CACHE_DIR,
     RAGAS_MAX_ATTEMPTS,
@@ -100,10 +102,11 @@ def evals_api_key(env_file: Path = EVALS_ENV_FILE) -> str:
 
 # The judge's request settings. Ragas detects reasoning models by a whole-number
 # version after "gpt-", so it misses "gpt-6.2-sol" and would send temperature, top_p
-# and max_tokens. So the parameters are set here: only the output cap, under the
-# name reasoning models expect.
+# and max_tokens. So the parameters are set here: the output cap, under the name
+# reasoning models expect, and the reasoning effort (see settings).
 JUDGE_REQUEST_SETTINGS: Mapping[str, object] = {
-    "max_completion_tokens": MAX_COMPLETION_TOKENS
+    "max_completion_tokens": MAX_COMPLETION_TOKENS,
+    "reasoning_effort": JUDGE_REASONING_EFFORT,
 }
 
 
@@ -269,6 +272,7 @@ def generator_llm(
     chat = ChatOpenAI(
         model=GENERATOR_MODEL,
         max_completion_tokens=MAX_COMPLETION_TOKENS,
+        reasoning_effort=GENERATOR_REASONING_EFFORT,
         api_key=SecretStr(api_key),  # LangChain's type; shows as ****** if printed
         # Without these metered clients, LangChain would create unmetered ones.
         http_client=httpx.Client(transport=SyncCallsRefused()),
@@ -277,6 +281,7 @@ def generator_llm(
     )
     request_settings = {
         "max_completion_tokens": MAX_COMPLETION_TOKENS,
+        "reasoning_effort": GENERATOR_REASONING_EFFORT,
         "bypass_temperature": bypass_temperature,
         "bypass_n": bypass_n,
     }

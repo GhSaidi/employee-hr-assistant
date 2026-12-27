@@ -36,8 +36,11 @@ class EvalSample(BaseModel, frozen=True):
     question_type: QuestionType
     reference_answer: str | None = None
     relevant_pages: tuple[PageRef, ...] = ()
-    # Who wrote it, plus the model: e.g. "ragas/gpt-6.1-terra", "claude/claude-opus-5-5",
-    # "+edited" when changed by hand. (The first pilot candidates say just "ragas".)
+    # Who wrote it, plus the model and its reasoning effort: "writer/model@effort",
+    # e.g. "ragas/gpt-6.1-terra@medium", "claude/claude-opus-5-5@medium"; an edit
+    # appends "+edited:writer/model@effort". Samples written before the effort was
+    # recorded (2026-12-26) have no "@effort"; the first pilot candidates say just
+    # "ragas".
     provenance: str = Field(min_length=1)
 
     @property
