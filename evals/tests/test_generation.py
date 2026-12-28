@@ -354,6 +354,8 @@ def test_candidates_are_labelled_and_bad_samples_kept_aside() -> None:
         ("ragas-002", QuestionType.MULTI_HOP),
     ]
     assert accepted[1].relevant_pages == (PAGES["leave text"], PAGES["holiday text"])
+    # Each candidate names the generator that wrote it (results split by generator).
+    assert [s.generator for s in accepted] == [SINGLE_HOP, MULTI_HOP]
     # Writer, model and effort, so each sample names its origin without a lookup.
     assert {s.provenance for s in accepted} == {
         f"ragas/{GENERATOR_MODEL}@{GENERATOR_REASONING_EFFORT}"

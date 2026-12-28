@@ -42,6 +42,10 @@ class EvalSample(BaseModel, frozen=True):
     # recorded (2026-12-26) have no "@effort"; the first pilot candidates say just
     # "ragas".
     provenance: str = Field(min_length=1)
+    # The Ragas generator that wrote a generated question (e.g.
+    # "multi_hop_abstract_query_synthesizer"), so results can be split by generator;
+    # None for questions written by hand. Files from before 2026-12-27 lack it.
+    generator: str | None = None
 
     @property
     def answerable(self) -> bool:

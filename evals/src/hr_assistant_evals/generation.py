@@ -335,6 +335,7 @@ def candidate(
         reference_answer=sample.reference,
         relevant_pages=relevant_pages(contexts, pages),
         provenance=PROVENANCE,
+        generator=synthesizer,
     )
 
 
