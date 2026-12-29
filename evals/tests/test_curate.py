@@ -38,28 +38,30 @@ def raw_question(
     }
 
 
+def write_candidates(datasets: Path, *, with_generators: bool) -> None:
+    """Three generated questions; without generators like the pilot candidates,
+    which predate the field."""
+    questions = [
+        (raw_question("ragas-001"), "single_hop_specific_query_synthesizer"),
+        (raw_question("ragas-002", "multi_hop", (HOLIDAYS, LEAVE)), MULTI_HOP_SPECIFIC),
+        (raw_question("ragas-003", "multi_hop", (LEAVE,)), MULTI_HOP_ABSTRACT),
+    ]
+    lines = (
+        json.dumps(
+            {**question, "generator": generator} if with_generators else question
+        )
+        for question, generator in questions
+    )
+    (datasets / GENERATED).write_text("".join(line + "\n" for line in lines))
+
+
 @pytest.fixture
 def datasets(tmp_path: Path) -> Path:
-    """A generated candidates file with its generators file, and a handwritten one."""
+    """A generated candidates file whose questions carry their generator, and a
+    handwritten one."""
     (tmp_path / "candidates").mkdir()
     (tmp_path / "handwritten").mkdir()
-    questions = [
-        raw_question("ragas-001"),
-        raw_question("ragas-002", "multi_hop", (HOLIDAYS, LEAVE)),
-        raw_question("ragas-003", "multi_hop", (LEAVE,)),
-    ]
-    (tmp_path / GENERATED).write_text("".join(json.dumps(q) + "\n" for q in questions))
-    (tmp_path / "candidates" / "run.generators.json").write_text(
-        json.dumps(
-            {
-                "generator_of": {
-                    "ragas-001": "single_hop_specific_query_synthesizer",
-                    "ragas-002": MULTI_HOP_SPECIFIC,
-                    "ragas-003": MULTI_HOP_ABSTRACT,
-                }
-            }
-        )
-    )
+    write_candidates(tmp_path, with_generators=True)
     unanswerable = {
         "id": "claude-001",
         "question": "Mileage rate?",
@@ -108,7 +110,7 @@ def test_kept_questions_are_built_in_decision_order_with_their_generator(
         "ragas-003",
         "claude-001",
     ]
-    # The generator comes from the generators file next to the candidates.
+    # Each generated question carries its generator into the curated dataset.
     assert [s.generator for s in samples] == [
         "single_hop_specific_query_synthesizer",
         MULTI_HOP_SPECIFIC,
@@ -251,7 +253,7 @@ def test_unmet_targets_are_refused(datasets: Path) -> None:
 def test_multi_hop_without_a_known_generator_counts_as_its_own_kind(
     datasets: Path,
 ) -> None:
-    (datasets / "candidates" / "run.generators.json").unlink()  # like the pilot run
+    write_candidates(datasets, with_generators=False)
 
     with pytest.raises(
         CurationError, match=r"multi_hop \(generator unknown\): 2, expected 0"

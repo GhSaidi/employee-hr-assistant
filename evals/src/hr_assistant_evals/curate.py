@@ -16,7 +16,6 @@ misses its targets.
 """
 
 import argparse
-import json
 import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -37,9 +36,6 @@ from .settings import DATASETS_DIR
 
 DECISIONS_FILE = DATASETS_DIR / "curation" / "v1-decisions.jsonl"
 CURATED_FILE = DATASETS_DIR / "curated" / "v1.jsonl"
-# Next to a generated candidates file "<name>.jsonl": "<name>.generators.json", a
-# copy of the run's MLflow artifact question_generators.json (git-ignored there).
-GENERATORS_SUFFIX = ".generators.json"
 
 MULTI_HOP_SPECIFIC = MultiHopSpecificQuerySynthesizer.name
 MULTI_HOP_ABSTRACT = MultiHopAbstractQuerySynthesizer.name
@@ -150,22 +146,10 @@ def load_decisions(path: Path) -> list[Decision]:
     return decisions
 
 
-def load_generators(source: Path) -> Mapping[str, str]:
-    """Which generator wrote each question of a candidates file; empty if unknown."""
-    path = source.with_name(source.stem + GENERATORS_SUFFIX)
-    if not path.exists():
-        return {}
-    generator_of: Mapping[str, str] = json.loads(path.read_text())["generator_of"]
-    return generator_of
-
-
-def curated_sample(
-    raw: EvalSample, decision: Decision, generator: str | None
-) -> EvalSample:
+def curated_sample(raw: EvalSample, decision: Decision) -> EvalSample:
     """The raw question with the decision's new id, corrections and edits applied."""
     data: dict[str, Any] = raw.model_dump()
     data["id"] = decision.new_id or raw.id
-    data["generator"] = raw.generator or generator
     provenance = decision.corrected_provenance or raw.provenance
     if decision.edits is not None:
         data.update(decision.edits.model_dump(exclude_none=True))
@@ -200,11 +184,8 @@ def build(
         by_key[key] = decision
 
     raw: dict[tuple[str, str], EvalSample] = {}
-    generators: dict[str, Mapping[str, str]] = {}
     for source in sources:
-        path = datasets_dir / source
-        generators[source] = load_generators(path)
-        for sample in load_dataset(path):
+        for sample in load_dataset(datasets_dir / source):
             raw[(source, sample.id)] = sample
     undecided = sorted(f"{source} {id_}" for source, id_ in raw.keys() - by_key.keys())
     if undecided:
@@ -214,7 +195,7 @@ def build(
         raise CurationError(f"decisions for unknown questions: {', '.join(unknown)}")
 
     curated = [
-        curated_sample(raw[key], decision, generators[key[0]].get(key[1]))
+        curated_sample(raw[key], decision)
         for key, decision in by_key.items()
         if decision.decision == "keep"
     ]
