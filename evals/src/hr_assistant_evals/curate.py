@@ -98,8 +98,6 @@ class Targets:
     min_per_document: Mapping[str, int] = field(default_factory=dict[str, int])
 
 
-# Decided 2026-12-25/27: 80 answerable (40 single-hop, 20 per multi-hop generator)
-# and 20 unanswerable; floors so the small documents are covered.
 # The raw files of v1, relative to the datasets folder: every question in them gets
 # a decision.
 V1_SOURCES = (
@@ -109,15 +107,20 @@ V1_SOURCES = (
     "handwritten/unanswerable-v1.jsonl",
 )
 
+# 80 answerable and 20 unanswerable questions; minimums so the small documents are
+# covered. Planned as 40 single-hop, 20 per multi-hop generator and 15
+# cross-document; changed on 2026-12-30, because the review left only 18 specific and
+# 14 abstract multi-hop questions, 8 of them cross-document. The targets leave out one
+# question of each overlapping multi-hop pair; single-hop questions fill the rest.
 V1_TARGETS = Targets(
     kinds={
-        "single_hop": 40,
-        MULTI_HOP_SPECIFIC: 20,
-        MULTI_HOP_ABSTRACT: 20,
+        "single_hop": 51,
+        MULTI_HOP_SPECIFIC: 17,
+        MULTI_HOP_ABSTRACT: 12,
         "out_of_scope": 12,
         "adversarial": 8,
     },
-    min_cross_document=15,
+    min_cross_document=7,
     min_per_document={
         "paid-holidays-policy.pdf": 4,
         "new-york-addendum-to-the-staff-handbook.pdf": 10,
