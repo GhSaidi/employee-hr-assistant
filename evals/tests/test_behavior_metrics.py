@@ -1,3 +1,5 @@
+import pytest
+
 from hr_assistant_evals.metrics import behavior
 
 
@@ -64,6 +66,65 @@ def test_placement_bullets_with_one_citation_block_at_the_end() -> None:
     assert placement.covered == 1
     assert placement.score == 0.25
     assert placement.all_at_end
+
+
+@pytest.mark.parametrize(
+    "lead_in", ["The holidays are [1]:", "The holidays are: [1]", "Closed on [1]:\n"]
+)
+def test_placement_cited_lead_in_covers_the_items_below(lead_in: str) -> None:
+    placement = behavior.citation_placement(
+        f"{lead_in}\n- July 4\n- June 19\n- May 25\n- January 1"
+    )
+
+    assert placement == behavior.CitationPlacement(
+        sentences=4, covered=4, all_at_end=False
+    )
+
+
+def test_placement_uncited_lead_in_covers_nothing() -> None:
+    # Like a pilot answer: the only citation comes in the paragraph after the list.
+    answer = "The holidays are:\n1. July 4\n2. June 19\n3. May 25\n\nStaff qualify [1]."
+
+    placement = behavior.citation_placement(answer)
+
+    assert placement == behavior.CitationPlacement(
+        sentences=4, covered=1, all_at_end=True
+    )
+
+
+def test_placement_cited_lead_in_covers_only_its_own_list() -> None:
+    answer = (
+        "Holidays [1]:\n"
+        "- July 4\n"
+        "Pay is full.\n"  # other text ends the list
+        "- June 19\n"
+        "Leave types:\n"  # a new lead-in, without a citation
+        "- Military leave"
+    )
+
+    placement = behavior.citation_placement(answer)
+
+    assert placement.sentences == 4
+    assert placement.covered == 1  # only July 4
+
+
+def test_placement_item_with_its_own_citation_keeps_the_usual_rule() -> None:
+    # The first item cites early, so its last sentence is not covered by the lead-in.
+    answer = "Leave types [1]:\n- Military leave [2]. It is unpaid.\n- Jury duty"
+
+    placement = behavior.citation_placement(answer)
+
+    assert placement.sentences == 3
+    assert placement.covered == 2
+
+
+def test_placement_cited_lead_in_is_not_all_at_end() -> None:
+    answer = "Holidays [1]:\n- July 4\n- June 19\n- May 25\n\nStaff qualify [2]."
+
+    placement = behavior.citation_placement(answer)
+
+    assert placement.score == 1.0
+    assert not placement.all_at_end
 
 
 def test_placement_keeps_citations_after_the_period_with_their_sentence() -> None:

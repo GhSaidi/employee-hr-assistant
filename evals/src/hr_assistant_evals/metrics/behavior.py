@@ -9,7 +9,6 @@ display agree on what counts as a citation.
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
-from itertools import chain
 
 from employee_hr_assistant.rag.citations import CITATION_PATTERN
 
@@ -23,6 +22,9 @@ _SENTENCE_END = re.compile(rf"[.!?](?:{CITATION_PATTERN.pattern})*(?=\s|$)")
 # A list marker at the start of a line ("1. ", "2) ", "- ", "* ", "• "); its "." is
 # not a sentence end.
 _LIST_MARKER = re.compile(r"^\s*(?:\d+[.)]|[-*•])\s+")
+# A lead-in ends in ":", with any citations before or after the colon:
+# "The holidays are [1]:" or "The holidays are: [1]".
+_LEAD_IN = re.compile(rf":(?:{CITATION_PATTERN.pattern})*$")
 
 
 def cited_numbers(answer: str) -> list[int]:
@@ -56,13 +58,16 @@ def _split_sentences(paragraph: str) -> list[str]:
         sentences.append(paragraph[start : end.end()].strip())
         start = end.end()
     sentences.append(paragraph[start:].strip())
-    # Drop empty parts and lead-ins such as "**Maternity leave**:", which state no fact.
-    return [s for s in sentences if s and not s.endswith(":")]
+    return [s for s in sentences if s]
+
+
+def _is_cited(text: str) -> bool:
+    return CITATION_PATTERN.search(text) is not None
 
 
 @dataclass(frozen=True)
 class CitationPlacement:
-    sentences: int  # sentences that state something (lead-ins ending in ":" excluded)
+    sentences: int  # sentences that state something (lead-ins excluded)
     covered: int  # sentences with a citation where the rule expects one
     all_at_end: bool  # every citation sits in the last sentence of a longer answer
 
@@ -78,35 +83,54 @@ def citation_placement(answer: str) -> CitationPlacement:
     The answer is split into paragraphs (lines, so each bullet counts on its own)
     and sentences. A sentence is covered if it carries a citation itself, or if it
     belongs to a short paragraph (at most MAX_SHORT_PARAGRAPH_SENTENCES sentences)
-    whose last sentence carries one. Heuristic: abbreviations such as "e.g." can
-    split a sentence early.
+    whose last sentence carries one. A lead-in such as "The holidays are [1]:" states
+    no fact and isn't counted, but its citation covers the list items directly below
+    it (blank lines allowed) that have no citation of their own.
+
+    Heuristic: abbreviations such as "e.g." can split a sentence early, and only the
+    position of citations is checked, not whether the passage supports the text.
 
     Example: "Leave is paid [1]. It lasts six weeks [1]." -> 2 of 2 covered;
-    a six-sentence paragraph with one citation at its end -> 1 of 6 covered.
+    a six-sentence paragraph with one citation at its end -> 1 of 6 covered;
+    "The holidays are [1]:" followed by four uncited items -> 4 of 4 covered.
     """
-    # Each line is a paragraph; lines without sentences (blank, lead-ins) are dropped.
-    sentences_per_paragraph = [
-        sentences
-        for paragraph in answer.splitlines()
-        if (sentences := _split_sentences(paragraph))
-    ]
-    all_sentences = list(chain.from_iterable(sentences_per_paragraph))
-
+    cited_sentences: list[bool] = []  # per counted sentence: does it carry a citation?
     covered = 0
-    for sentences in sentences_per_paragraph:
-        cited = [CITATION_PATTERN.search(s) is not None for s in sentences]
-        if len(sentences) <= MAX_SHORT_PARAGRAPH_SENTENCES and cited[-1]:
-            covered += len(sentences)
+    any_lead_in_cited = False
+    list_cited = False  # does the lead-in of the current list carry a citation?
+
+    # Each line is a paragraph.
+    for line in answer.splitlines():
+        sentences = _split_sentences(line)
+        if not sentences:
+            continue
+        is_item = _LIST_MARKER.match(line) is not None
+        lead_in = sentences.pop() if _LEAD_IN.search(sentences[-1]) else None
+
+        cited = [_is_cited(sentence) for sentence in sentences]
+        cited_sentences += cited
+        short_and_cited_at_end = (
+            0 < len(cited) <= MAX_SHORT_PARAGRAPH_SENTENCES and cited[-1]
+        )
+        covered_by_lead_in = is_item and list_cited and not any(cited)
+        if short_and_cited_at_end or covered_by_lead_in:
+            covered += len(cited)
         else:
             covered += sum(cited)
 
-    cited_sentences = [CITATION_PATTERN.search(s) is not None for s in all_sentences]
+        if lead_in is not None:
+            list_cited = _is_cited(lead_in)
+            any_lead_in_cited = any_lead_in_cited or list_cited
+        elif not is_item:
+            list_cited = False  # other text ends the list
+
     all_at_end = (
-        len(all_sentences) > MAX_SHORT_PARAGRAPH_SENTENCES
+        len(cited_sentences) > MAX_SHORT_PARAGRAPH_SENTENCES
         and cited_sentences[-1]
         and not any(cited_sentences[:-1])
+        and not any_lead_in_cited
     )
-    return CitationPlacement(len(all_sentences), covered, all_at_end)
+    return CitationPlacement(len(cited_sentences), covered, all_at_end)
 
 
 @dataclass(frozen=True)
