@@ -179,6 +179,10 @@ ANSWER_INSTRUCTIONS = (
     "find the answer in the retrieved passages. "
     "Keep the answer concise, preferably under 200 words. "
     "Cite supporting passages using [1], [2], etc. "
+    "Put each citation directly after the sentence or list item it supports, "
+    "not all at the end. If one passage supports a whole list, cite it once in the "
+    "line that introduces the list, before the colon, for example: "
+    '"The holidays are [1]:". '
     "Use square brackets only for citations; write other numbers without brackets. "
     "Do not invent citations."
 )
