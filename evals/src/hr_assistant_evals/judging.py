@@ -219,10 +219,13 @@ def judge_metrics(
     llm: InstructorBaseRagasLLM, embeddings: BaseRagasEmbedding
 ) -> JudgeMetrics:
     """The metrics, with Ragas' default settings (AnswerCorrectness: 0.75 facts,
-    0.25 similarity; AnswerRelevancy: 3 generated questions). Building them is free."""
+    0.25 similarity) except for AnswerRelevancy, which takes one sample instead of 3.
+    Building them is free."""
     return JudgeMetrics(
         faithfulness=Faithfulness(llm=llm),
-        answer_relevancy=AnswerRelevancy(llm=llm, embeddings=embeddings),
+        # One sample: the metric repeats the same prompt, and the judge's cache would
+        # answer every repeat with the first response.
+        answer_relevancy=AnswerRelevancy(llm=llm, embeddings=embeddings, strictness=1),
         answer_correctness=AnswerCorrectness(llm=llm, embeddings=embeddings),
         context_precision=ContextPrecision(llm=llm),
         context_recall=ContextRecall(llm=llm),

@@ -223,6 +223,23 @@ def test_ragas_metrics_run_only_on_answerable_questions(
     }
 
 
+def test_answer_relevancy_asks_the_judge_once() -> None:
+    fake = FakeOpenAI(
+        content='{"question": "How many vacation days?", "noncommittal": 0}'
+    )
+    _, metrics = offline_judge(fake)  # no cache: every repeat would be a request
+
+    result = asyncio.run(
+        metrics.answer_relevancy.ascore(
+            user_input="How many vacation days do staff get?",
+            response="Staff get 20 days [1].",
+        )
+    )
+
+    assert result.value == pytest.approx(1.0)  # the fake embeds every text alike
+    assert [r["model"] for r in fake.requests].count(JUDGE_MODEL) == 1
+
+
 def test_refusal_verdict_goes_through_the_judge() -> None:
     fake = FakeOpenAI(
         content='{"reason": "It says it cannot find it.", "value": "refused"}'
