@@ -48,6 +48,7 @@ from .clients import (
     judge_embeddings,
     judge_llm,
 )
+from .curate import kind_of
 from .dataset import EvalSample, load_datasets
 from .generation import (
     Chunk,
@@ -58,7 +59,10 @@ from .generation import (
     select_chunks,
 )
 from .judging import (
+    ANSWER_CORRECTNESS,
     APP_RECALL,
+    CONTEXT_RECALL,
+    FAITHFULNESS,
     AppAnswer,
     MetricCost,
     Outcome,
@@ -525,6 +529,45 @@ def metric_cost_metrics(costs: Mapping[str, MetricCost]) -> dict[str, float]:
     return metrics
 
 
+# The group table's columns: header -> key in summarize(). Two scores say whether the
+# search found the right text, three what the app did with it.
+GROUP_COLUMNS = {
+    APP_RECALL: f"retrieval.{APP_RECALL}",
+    CONTEXT_RECALL: f"{CONTEXT_RECALL}.mean",
+    FAITHFULNESS: f"{FAITHFULNESS}.mean",
+    ANSWER_CORRECTNESS: f"{ANSWER_CORRECTNESS}.mean",
+    "false_refusal_rate": "false_refusal_rate",
+}
+
+
+def group_table(results: Sequence[QuestionResult]) -> list[str]:
+    """The main scores per kind of answerable question (kind_of, as in the dataset's
+    targets), in addition to the overall ones. "-" means no question had a value."""
+    groups: dict[str, list[QuestionResult]] = {}
+    for result in results:
+        if result.answer.sample.answerable:
+            groups.setdefault(kind_of(result.answer.sample), []).append(result)
+
+    rows = [["group", "questions", *GROUP_COLUMNS]]
+    for kind, group in sorted(groups.items()):
+        summary = summarize(group)  # the same averages as for the whole run
+        scores = [summary.get(key) for key in GROUP_COLUMNS.values()]
+        rows.append(
+            [
+                kind.removesuffix("_query_synthesizer"),
+                str(len(group)),
+                *("-" if score is None else f"{score:.2f}" for score in scores),
+            ]
+        )
+    widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
+    return [
+        "  ".join(
+            cell.ljust(width) for cell, width in zip(row, widths, strict=True)
+        ).rstrip()
+        for row in rows
+    ]
+
+
 def judge_report(
     run: JudgedRun, summary: Mapping[str, float], costs: Mapping[str, MetricCost]
 ) -> list[str]:
@@ -549,6 +592,8 @@ def judge_report(
         if key.startswith("latency."):
             continue
         lines.append(f"  {key}: {summary[key]:.4g}")
+    lines.append("answerable questions by group:")
+    lines += [f"  {line}" for line in group_table(run.results)]
     lines.append(f"latency ({LATENCY_LABEL}):")
     for step in ("embed", "search", "generate", "total"):
         median, p95 = (summary.get(f"latency.{step}.{q}_s") for q in ("median", "p95"))

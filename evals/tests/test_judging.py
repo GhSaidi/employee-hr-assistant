@@ -17,6 +17,7 @@ from ragas.llms.base import InstructorLLM
 from ragas.metrics.result import MetricResult
 
 from hr_assistant_evals import clients, judging, pilot
+from hr_assistant_evals.curate import MULTI_HOP_ABSTRACT as ABSTRACT
 from hr_assistant_evals.dataset import EvalSample, PageRef, QuestionType
 from hr_assistant_evals.judging import (
     ANSWER_CORRECTNESS,
@@ -39,7 +40,12 @@ from hr_assistant_evals.settings import (
     METRIC_DEPTH,
     PRICES,
 )
-from hr_assistant_evals.usage import BudgetExceededError, Usage, UsageTracker
+from hr_assistant_evals.usage import (
+    BudgetExceededError,
+    PhaseUsage,
+    Usage,
+    UsageTracker,
+)
 
 FAKE_KEY = "test-key-not-real"
 SOURCE = "handbook.pdf"
@@ -502,6 +508,56 @@ def test_question_rows_have_one_row_per_question() -> None:
     assert rows["errors"][0] == "answer_correctness: failed: ValueError: x"
     assert rows[judging.APP_RECALL][2] is None  # no labels for unanswerable
     assert judging.APP_RECALL == f"recall_at_{APP_TOP_K}"
+
+
+def test_group_table_splits_answerable_questions_by_kind() -> None:
+    abstract = answerable("ragas-003").model_copy(
+        update={"question_type": QuestionType.MULTI_HOP, "generator": ABSTRACT}
+    )
+    # Single-hop, although a multi-hop builder wrote it: relabelled in the review.
+    relabelled = answerable("ragas-004").model_copy(update={"generator": ABSTRACT})
+    everything = [
+        *results(),
+        QuestionResult(
+            app_answer(abstract),
+            {REFUSAL: verdict(False), FAITHFULNESS: Outcome(value=0.25)},
+        ),
+        QuestionResult(
+            app_answer(relabelled),
+            {REFUSAL: verdict(False), FAITHFULNESS: Outcome(value=0.5)},
+        ),
+    ]
+
+    header, *rows = [line.split() for line in pilot.group_table(everything)]
+
+    assert header[:3] == ["group", "questions", judging.APP_RECALL]
+    assert header[4] == FAITHFULNESS
+    # Unanswerable questions have no row. Faithfulness: 0.25 alone; 1.0 and 0.5
+    # averaged, the undefined one left out. One of three single-hop ones refused.
+    assert rows == [
+        ["multi_hop_abstract", "1", "1.00", "-", "0.25", "-", "0.00"],
+        ["single_hop", "3", "1.00", "-", "0.75", "-", "0.33"],
+    ]
+
+
+def test_records_name_the_ragas_question_builder() -> None:
+    sample = answerable().model_copy(update={"generator": ABSTRACT})
+    result = QuestionResult(app_answer(sample), {})
+
+    assert judging.result_record(result)["generator"] == ABSTRACT
+    assert judging.question_rows([result])["generator"] == [ABSTRACT]
+
+
+def test_report_shows_the_groups_next_to_the_overall_scores() -> None:
+    no_usage = PhaseUsage(usage_by_model={}, requests=0, cost_usd=Decimal(0))
+    run = pilot.JudgedRun(results(), {}, no_usage, no_usage)
+
+    report = pilot.judge_report(run, judging.summarize(run.results), {})
+
+    assert "  faithfulness.mean: 1" in report  # the overall score stays
+    assert [f"  {line}" for line in pilot.group_table(run.results)] == [
+        line for line in report if line.startswith(("  group ", "  single_hop "))
+    ]
 
 
 # --- the judge command -----------------------------------------------------------
