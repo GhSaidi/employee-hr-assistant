@@ -9,7 +9,7 @@ from mlflow.tracing.utils.environment import (
     resolve_env_metadata,  # pyright: ignore[reportUnknownVariableType]  # untyped in MLflow
 )
 
-from hr_assistant_evals import pilot, run_context
+from hr_assistant_evals import run_context, runs
 from hr_assistant_evals.run_context import GIT_DIRTY_TAG, REPO_ROOT, ProjectRunContext
 from hr_assistant_evals.settings import EVALS_API_KEY_VARIABLE
 
@@ -22,9 +22,9 @@ def fake_git(outputs: dict[str, str]) -> run_context.GitRunner:
 
 
 def test_source_is_relative_to_the_repository() -> None:
-    started = str(REPO_ROOT / "evals" / "src" / "hr_assistant_evals" / "pilot.py")
+    started = str(REPO_ROOT / "evals" / "src" / "hr_assistant_evals" / "runs.py")
 
-    assert run_context.source_name(started) == "evals/src/hr_assistant_evals/pilot.py"
+    assert run_context.source_name(started) == "evals/src/hr_assistant_evals/runs.py"
 
 
 def test_source_outside_the_repository_keeps_only_the_file_name(tmp_path: Path) -> None:
@@ -123,10 +123,10 @@ def test_commands_start_nothing_without_an_identity(
     def must_not_run(*args: object, **kwargs: object) -> None:
         pytest.fail("nothing may start without an identity")
 
-    monkeypatch.setattr(pilot, "require_identity", no_identity)
-    monkeypatch.setattr(pilot, "mlflow_server", must_not_run)
-    monkeypatch.setattr(pilot, "prepare_tokenizer", must_not_run)
+    monkeypatch.setattr(runs, "require_identity", no_identity)
+    monkeypatch.setattr(runs, "mlflow_server", must_not_run)
+    monkeypatch.setattr(runs, "prepare_tokenizer", must_not_run)
 
-    assert pilot.main(["check"]) == 2
-    assert pilot.main(["generate", "--budget", "1"]) == 2
+    assert runs.main(["check"]) == 2
+    assert runs.main(["generate", "--budget", "1"]) == 2
     assert "user.name" in capsys.readouterr().err

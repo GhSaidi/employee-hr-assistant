@@ -9,7 +9,7 @@ request, whether it comes from this package, Ragas or LangChain:
   response is never refused: it is already paid for, and refusing it would throw
   the answer away. A problem it reveals stops the next request instead.
 
-The budget is a per-run limit chosen when a pilot command starts. Requests that
+The budget is a per-run limit chosen when a command starts. Requests that
 are already on their way when it is reached still finish and are billed, so a run
 can overshoot by at most (requests in flight) x (cost of one call). One judge call
 costs at most about $0.045 (4,096 output tokens at $10 per 1M plus its input), so

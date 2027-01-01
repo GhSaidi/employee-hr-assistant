@@ -14,7 +14,7 @@ from ragas.testset.synthesizers import (
 )
 
 import hr_assistant_evals
-from hr_assistant_evals import clients, generation, pilot
+from hr_assistant_evals import clients, generation, runs
 from hr_assistant_evals.dataset import PageRef, QuestionType, load_dataset
 from hr_assistant_evals.generation import Chunk
 from hr_assistant_evals.settings import (
@@ -60,25 +60,25 @@ def test_generate_loads_the_tokenizer_before_anything_is_paid(
     def must_not_run(*args: object, **kwargs: object) -> None:
         pytest.fail("nothing may start before the tokenizer is ready")
 
-    monkeypatch.setattr(pilot, "prepare_tokenizer", download_fails)
-    monkeypatch.setattr(pilot, "read_index_chunks", must_not_run)
-    monkeypatch.setattr(pilot, "mlflow_server", must_not_run)
-    monkeypatch.setattr(pilot, "generator_llm", must_not_run)
+    monkeypatch.setattr(runs, "prepare_tokenizer", download_fails)
+    monkeypatch.setattr(runs, "read_index_chunks", must_not_run)
+    monkeypatch.setattr(runs, "mlflow_server", must_not_run)
+    monkeypatch.setattr(runs, "generator_llm", must_not_run)
 
     with pytest.raises(OSError, match="download failed"):
-        pilot.main(["generate", "--budget", "1"])
+        runs.main(["generate", "--budget", "1"])
 
 
 def test_generate_requires_a_budget() -> None:
     with pytest.raises(SystemExit):
-        pilot.main(["generate"])
+        runs.main(["generate"])
 
 
 def test_all_sources_and_source_exclude_each_other(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     with pytest.raises(SystemExit):
-        pilot.main(["generate", "--budget", "1", "--all-sources", "--source", LEAVE])
+        runs.main(["generate", "--budget", "1", "--all-sources", "--source", LEAVE])
 
     assert "not allowed with argument --all-sources" in capsys.readouterr().err
 
@@ -87,12 +87,12 @@ def test_generation_sources() -> None:
     index = [chunk("x", LEAVE), chunk("y", HOLIDAYS), chunk("z", HOLIDAYS, 2)]
 
     # Every source in the index, not a list kept by hand.
-    assert pilot.generation_sources(index, None, all_sources=True) == [
+    assert runs.generation_sources(index, None, all_sources=True) == [
         HOLIDAYS,
         LEAVE,
     ]
-    assert pilot.generation_sources(index, [LEAVE], all_sources=False) == [LEAVE]
-    assert pilot.generation_sources(index, None, all_sources=False) == list(
+    assert runs.generation_sources(index, [LEAVE], all_sources=False) == [LEAVE]
+    assert runs.generation_sources(index, None, all_sources=False) == list(
         PILOT_SOURCES
     )
 
@@ -100,12 +100,12 @@ def test_generation_sources() -> None:
 def test_full_runs_are_named_full() -> None:
     now = datetime(2026, 12, 23, 9, 5, 7, tzinfo=UTC)
 
-    assert pilot.generation_names(True, False, now) == (
+    assert runs.generation_names(True, False, now) == (
         "full-20261223T090507Z",
         "full-generate",
     )
-    assert pilot.generation_names(True, True, now)[1] == "full-graph-only"
-    assert pilot.generation_names(False, False, now) == (
+    assert runs.generation_names(True, True, now)[1] == "full-graph-only"
+    assert runs.generation_names(False, False, now) == (
         "pilot-20261223T090507Z",
         "pilot-generate",
     )
@@ -128,13 +128,13 @@ def test_all_sources_selects_every_pdf_in_the_index(
     def stop() -> None:
         raise Stop  # the free steps are done; nothing paid starts
 
-    monkeypatch.setattr(pilot, "prepare_tokenizer", lambda: None)
-    monkeypatch.setattr(pilot, "read_index_chunks", lambda: index)
-    monkeypatch.setattr(pilot, "select_chunks", select)
-    monkeypatch.setattr(pilot, "mlflow_server", stop)
+    monkeypatch.setattr(runs, "prepare_tokenizer", lambda: None)
+    monkeypatch.setattr(runs, "read_index_chunks", lambda: index)
+    monkeypatch.setattr(runs, "select_chunks", select)
+    monkeypatch.setattr(runs, "mlflow_server", stop)
 
     with pytest.raises(Stop):
-        pilot.main(["generate", "--budget", "1", "--all-sources"])
+        runs.main(["generate", "--budget", "1", "--all-sources"])
 
     assert selected == [HOLIDAYS, LEAVE, "other.pdf"]
 
@@ -421,11 +421,11 @@ def test_relabelled_questions_are_reported(monkeypatch: pytest.MonkeyPatch) -> N
 
     assert result.relabelled() == ["ragas-001"]
     assert result.accepted_by() == {MULTI_HOP: 1, SINGLE_HOP: 1}  # by generator
-    assert pilot.generator_lines(result)[-1] == (
+    assert runs.generator_lines(result)[-1] == (
         "  relabelled single-hop (multi-hop from one passage): 1 (ragas-001)"
     )
-    assert pilot.generator_summary(result)["relabelled_single_hop"] == ["ragas-001"]
-    assert pilot.generator_metrics(result)["questions.relabelled_single_hop"] == 1
+    assert runs.generator_summary(result)["relabelled_single_hop"] == ["ragas-001"]
+    assert runs.generator_metrics(result)["questions.relabelled_single_hop"] == 1
 
 
 def test_saved_candidates_load_as_a_dataset(tmp_path: Path) -> None:
@@ -439,12 +439,12 @@ def test_saved_candidates_load_as_a_dataset(tmp_path: Path) -> None:
         question_usage=NO_USAGE,
     )
 
-    paths = pilot.save_generation(result, tmp_path, "run")
+    paths = runs.save_generation(result, tmp_path, "run")
 
     assert [path.name for path in paths] == ["run.jsonl", "run.rejected.jsonl"]
     assert load_dataset(paths[0]) == accepted
     with pytest.raises(FileExistsError):  # an earlier run is never overwritten
-        pilot.save_generation(result, tmp_path, "run")
+        runs.save_generation(result, tmp_path, "run")
 
 
 # --- the run ----------------------------------------------------------------------
@@ -479,7 +479,7 @@ def test_graph_and_questions_are_metered_separately(
     assert result.question_usage.requests == 1
     assert result.question_usage.cost_usd == Decimal("0.0015")
     assert (result.generated, len(result.candidates)) == (4, 2)
-    assert pilot.generation_report(result, len(chunks))[:2] == [
+    assert runs.generation_report(result, len(chunks))[:2] == [
         "knowledge graph: 2 chunks, 2 requests, $0.003, $0.0015 per chunk",
         f"  {GENERATOR_MODEL}: 2000 input (0 cached, 0 written to cache), "
         "200 output tokens (0 reasoning, in 0 of 2 responses)",
@@ -521,13 +521,13 @@ def test_questions_are_counted_per_generator(monkeypatch: pytest.MonkeyPatch) ->
     assert result.generated_by() == {SINGLE_HOP: 3, MULTI_HOP: 1}
     assert result.accepted_by() == {SINGLE_HOP: 1, MULTI_HOP: 1}
     assert result.generator_of["ragas-002"] == MULTI_HOP
-    assert pilot.generator_lines(result) == [
+    assert runs.generator_lines(result) == [
         "questions by generator: 4 requested, Ragas planned 4 (rounded up per "
         "generator), 4 generated",
         f"  {MULTI_HOP}: planned 2, generated 1, accepted 1",
         f"  {SINGLE_HOP}: planned 2, generated 3, accepted 1",
     ]
-    metrics = pilot.generator_metrics(result)
+    metrics = runs.generator_metrics(result)
     assert metrics[f"questions.{MULTI_HOP}.generated"] == 1
     assert metrics["questions.planned"] == 4
 
@@ -553,7 +553,7 @@ def test_graph_only_stops_before_the_questions(
     assert (result.generated, result.candidates, result.rejected) == (0, [], [])
     # A cache-hit check reads this: the graph phase used only the embeddings.
     assert set(result.graph_usage.usage_by_model) == {EMBEDDING_MODEL}
-    assert pilot.generation_report(result, len(chunks))[-1] == (
+    assert runs.generation_report(result, len(chunks))[-1] == (
         "questions: skipped (--graph-only)"
     )
 
@@ -563,7 +563,7 @@ def test_phase_metrics_show_tokens_per_model() -> None:
     start = tracker.snapshot()
     tracker.record(GENERATOR_MODEL, USAGE_BODY)
 
-    metrics = pilot.phase_metrics("graph", tracker.since(start), count=2)
+    metrics = runs.phase_metrics("graph", tracker.since(start), count=2)
 
     assert metrics == {
         "graph.requests": 1,

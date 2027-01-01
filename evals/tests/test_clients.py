@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from ragas.cache import DiskCacheBackend
 from ragas.run_config import RunConfig, add_async_retry
 
-from hr_assistant_evals import clients, pilot
+from hr_assistant_evals import clients, runs
 from hr_assistant_evals.settings import (
     APP_MODEL,
     APP_REASONING_EFFORT,
@@ -282,9 +282,9 @@ def test_judge_cache_uses_the_settings_it_sends(
 
 
 def offline_clients(monkeypatch: pytest.MonkeyPatch, fake: FakeOpenAI) -> list[str]:
-    """Make the pilot build its clients against the fake API.
+    """Make the run commands build their clients against the fake API.
 
-    Returns the list of API keys the pilot handed to each client, in order.
+    Returns the list of API keys the command handed to each client, in order.
     """
     keys: list[str] = []
 
@@ -313,10 +313,10 @@ def offline_clients(monkeypatch: pytest.MonkeyPatch, fake: FakeOpenAI) -> list[s
         keys.append(api_key)
         return clients.app_client(usage, api_key=api_key, transport=fake.transport())
 
-    monkeypatch.setattr(pilot, "judge_llm", judge)
-    monkeypatch.setattr(pilot, "generator_llm", generator)
-    monkeypatch.setattr(pilot, "judge_embeddings", embeddings)
-    monkeypatch.setattr(pilot, "app_client", app)
+    monkeypatch.setattr(runs, "judge_llm", judge)
+    monkeypatch.setattr(runs, "generator_llm", generator)
+    monkeypatch.setattr(runs, "judge_embeddings", embeddings)
+    monkeypatch.setattr(runs, "app_client", app)
     return keys
 
 
@@ -325,7 +325,7 @@ def test_check_reports_ok_for_every_model(monkeypatch: pytest.MonkeyPatch) -> No
     keys = offline_clients(monkeypatch, fake)
     usage = tracker()
 
-    results = asyncio.run(pilot.run_check(usage, FAKE_KEY))
+    results = asyncio.run(runs.run_check(usage, FAKE_KEY))
 
     assert results == {
         JUDGE_MODEL: "ok",
@@ -411,9 +411,9 @@ def test_check_without_a_key_starts_nothing(
     def no_server(*args: object, **kwargs: object) -> None:
         pytest.fail("the MLflow server must not start without a key")
 
-    monkeypatch.setattr(pilot, "mlflow_server", no_server)
+    monkeypatch.setattr(runs, "mlflow_server", no_server)
 
-    assert pilot.main(["check"]) == 2
+    assert runs.main(["check"]) == 2
     assert EVALS_API_KEY_VARIABLE in capsys.readouterr().err
 
 
@@ -423,7 +423,7 @@ def test_check_stops_when_the_budget_refuses_the_judge(
     fake = FakeOpenAI()
     offline_clients(monkeypatch, fake)
     built: list[str] = []
-    offline_generator = pilot.generator_llm
+    offline_generator = runs.generator_llm
 
     def recording_generator(
         usage: UsageTracker, use_cache: bool, api_key: str
@@ -431,12 +431,12 @@ def test_check_stops_when_the_budget_refuses_the_judge(
         built.append(GENERATOR_MODEL)
         return offline_generator(usage, use_cache=use_cache, api_key=api_key)
 
-    monkeypatch.setattr(pilot, "generator_llm", recording_generator)
+    monkeypatch.setattr(runs, "generator_llm", recording_generator)
     no_budget = UsageTracker(PRICES, budget_usd=Decimal("0"))
 
     # The judge's refusal arrives wrapped by instructor; it must still stop the check.
     with pytest.raises(BudgetExceededError):
-        asyncio.run(pilot.run_check(no_budget, FAKE_KEY))
+        asyncio.run(runs.run_check(no_budget, FAKE_KEY))
 
     assert built == []  # stopped at the judge: the generator was never built
     assert fake.requests == []
@@ -447,20 +447,20 @@ def test_check_hides_authentication_error_details(
 ) -> None:
     offline_clients(monkeypatch, FakeOpenAI(unauthorized=True))
 
-    results = asyncio.run(pilot.run_check(tracker(), FAKE_KEY))
+    results = asyncio.run(runs.run_check(tracker(), FAKE_KEY))
 
-    assert set(results.values()) == {pilot.AUTHENTICATION_FAILED}
+    assert set(results.values()) == {runs.AUTHENTICATION_FAILED}
     assert not any(KEY_FRAGMENT in result for result in results.values())
 
 
 def test_budget_option_is_an_exact_decimal() -> None:
-    assert pilot.budget_usd("0.05") == Decimal("0.05")
+    assert runs.budget_usd("0.05") == Decimal("0.05")
 
 
 @pytest.mark.parametrize("text", ["abc", "NaN", "Infinity", "-1"])
 def test_budget_option_refuses_non_amounts(text: str) -> None:
     with pytest.raises(argparse.ArgumentTypeError):
-        pilot.budget_usd(text)
+        runs.budget_usd(text)
 
 
 def test_check_reports_a_rejected_model_and_continues(
@@ -468,7 +468,7 @@ def test_check_reports_a_rejected_model_and_continues(
 ) -> None:
     offline_clients(monkeypatch, FakeOpenAI(fail_models=frozenset({GENERATOR_MODEL})))
 
-    results = asyncio.run(pilot.run_check(tracker(), FAKE_KEY))
+    results = asyncio.run(runs.run_check(tracker(), FAKE_KEY))
 
     assert results[JUDGE_MODEL] == "ok"
     assert results[GENERATOR_MODEL].startswith("failed:")

@@ -19,7 +19,7 @@ from ragas.embeddings.base import BaseRagasEmbedding
 from ragas.llms.base import InstructorLLM
 from ragas.metrics.result import MetricResult
 
-from hr_assistant_evals import clients, judging, pilot
+from hr_assistant_evals import clients, judging, runs
 from hr_assistant_evals.curate import MULTI_HOP_ABSTRACT as ABSTRACT
 from hr_assistant_evals.dataset import EvalSample, PageRef, QuestionType
 from hr_assistant_evals.judging import (
@@ -408,7 +408,7 @@ def test_metric_costs_per_question_it_ran_on() -> None:
     assert faithfulness.cost_usd == Decimal("0.01")  # 1,000 x $10 per 1M
     assert faithfulness.cost_per_question_usd == Decimal("0.005")
     assert costs[REFUSAL].cost_usd == 0  # nothing recorded under that label
-    metrics = pilot.metric_cost_metrics(costs)
+    metrics = runs.metric_cost_metrics(costs)
     assert metrics["judge.faithfulness.cost_per_question_usd"] == 0.005
     assert metrics[f"judge.faithfulness.{JUDGE_MODEL}.output_tokens"] == 1_000
 
@@ -531,7 +531,7 @@ def test_group_table_splits_answerable_questions_by_kind() -> None:
         ),
     ]
 
-    header, *rows = [line.split() for line in pilot.group_table(everything)]
+    header, *rows = [line.split() for line in runs.group_table(everything)]
 
     assert header[:3] == ["group", "questions", judging.APP_RECALL]
     assert header[4] == FAITHFULNESS
@@ -553,12 +553,12 @@ def test_records_name_the_ragas_question_builder() -> None:
 
 def test_report_shows_the_groups_next_to_the_overall_scores() -> None:
     no_usage = PhaseUsage(usage_by_model={}, requests=0, cost_usd=Decimal(0))
-    run = pilot.JudgedRun(results(), {}, no_usage, no_usage)
+    run = runs.JudgedRun(results(), {}, no_usage, no_usage)
 
-    report = pilot.judge_report(run, judging.summarize(run.results), {})
+    report = runs.judge_report(run, judging.summarize(run.results), {})
 
     assert "  faithfulness.mean: 1" in report  # the overall score stays
-    assert [f"  {line}" for line in pilot.group_table(run.results)] == [
+    assert [f"  {line}" for line in runs.group_table(run.results)] == [
         line for line in report if line.startswith(("  group ", "  single_hop "))
     ]
 
@@ -574,7 +574,7 @@ def test_judge_requires_budget_name_and_dataset(
     del options[missing]
 
     with pytest.raises(SystemExit):
-        pilot.main(["judge", *(part for pair in options.items() for part in pair)])
+        runs.main(["judge", *(part for pair in options.items() for part in pair)])
 
     assert f"required: {missing}" in capsys.readouterr().err
 
@@ -589,34 +589,34 @@ def test_judge_names_the_mlflow_run(
         raise Started(run_name)
 
     monkeypatch.setenv(EVALS_API_KEY_VARIABLE, FAKE_KEY)
-    monkeypatch.setattr(pilot, "require_identity", lambda: None)
-    monkeypatch.setattr(pilot, "mlflow_server", lambda: nullcontext(Mock()))
-    monkeypatch.setattr(pilot, "start_tracking", Mock())
+    monkeypatch.setattr(runs, "require_identity", lambda: None)
+    monkeypatch.setattr(runs, "mlflow_server", lambda: nullcontext(Mock()))
+    monkeypatch.setattr(runs, "start_tracking", Mock())
     monkeypatch.setattr(direct, "get_indexed_collection", Mock())
     monkeypatch.setattr(mlflow, "start_run", start_run)
     dataset = tmp_path / "one.jsonl"
     dataset.write_text(answerable().model_dump_json(), encoding="utf-8")
 
     with pytest.raises(Started, match="^baseline$"):
-        pilot.main(["judge", "--budget=1", "--name=baseline", f"--dataset={dataset}"])
+        runs.main(["judge", "--budget=1", "--name=baseline", f"--dataset={dataset}"])
 
 
 def test_invalid_dataset_stops_the_run_before_anything_starts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(EVALS_API_KEY_VARIABLE, FAKE_KEY)
-    monkeypatch.setattr(pilot, "require_identity", lambda: None)
+    monkeypatch.setattr(runs, "require_identity", lambda: None)
 
     def must_not_run(*args: object, **kwargs: object) -> None:
         pytest.fail("nothing may start before the dataset is valid")
 
-    monkeypatch.setattr(pilot, "mlflow_server", must_not_run)
+    monkeypatch.setattr(runs, "mlflow_server", must_not_run)
     monkeypatch.setattr(direct, "get_indexed_collection", must_not_run)
     bad = tmp_path / "bad.jsonl"
     bad.write_text('{"id": "x"}\n', encoding="utf-8")
 
     with pytest.raises(ValueError, match="bad.jsonl, line 1"):
-        pilot.main(["judge", "--budget=1", "--name=baseline", f"--dataset={bad}"])
+        runs.main(["judge", "--budget=1", "--name=baseline", f"--dataset={bad}"])
 
 
 @pytest.fixture
@@ -645,9 +645,9 @@ def use_fake_clients(monkeypatch: pytest.MonkeyPatch, fake: FakeOpenAI) -> None:
     def app(usage: UsageTracker, api_key: str) -> OpenAI:
         return clients.app_client(usage, api_key=api_key, transport=fake.transport())
 
-    monkeypatch.setattr(pilot, "judge_llm", judge)
-    monkeypatch.setattr(pilot, "judge_embeddings", embeddings)
-    monkeypatch.setattr(pilot, "app_client", app)
+    monkeypatch.setattr(runs, "judge_llm", judge)
+    monkeypatch.setattr(runs, "judge_embeddings", embeddings)
+    monkeypatch.setattr(runs, "app_client", app)
 
 
 @pytest.mark.usefixtures("no_tracing")
@@ -658,7 +658,7 @@ def test_judged_run_meters_both_phases_and_records_failures(
     use_fake_clients(monkeypatch, FakeOpenAI(content="not json"))
     usage = tracker()
 
-    run = pilot.run_judged(usage, FAKE_KEY, [answerable(), out_of_scope()], collection)
+    run = runs.run_judged(usage, FAKE_KEY, [answerable(), out_of_scope()], collection)
 
     assert run.stopped is None
     assert set(run.trace_ids) == {"ragas-001", "claude-001"}
@@ -711,7 +711,7 @@ def test_a_stop_during_the_answers_keeps_them_and_skips_the_judge(
     use_fake_clients(monkeypatch, FakeOpenAI())
     usage = UsageTracker(PRICES, budget_usd=Decimal("0.0001"))
 
-    run = pilot.run_judged(usage, FAKE_KEY, [answerable(), out_of_scope()], collection)
+    run = runs.run_judged(usage, FAKE_KEY, [answerable(), out_of_scope()], collection)
 
     assert run.stopped is not None and "Budget" in run.stopped
     assert [r.answer.sample.id for r in run.results] == ["ragas-001"]
@@ -728,7 +728,7 @@ def test_a_stop_during_the_judge_keeps_every_answer(
     # Enough for both answers and the first judge calls, not for the retries.
     usage = UsageTracker(PRICES, budget_usd=2 * ONE_ANSWER_STEP_USD + Decimal("0.0001"))
 
-    run = pilot.run_judged(usage, FAKE_KEY, [answerable(), out_of_scope()], collection)
+    run = runs.run_judged(usage, FAKE_KEY, [answerable(), out_of_scope()], collection)
 
     assert run.stopped is not None and "Budget" in run.stopped
     assert [r.answer.sample.id for r in run.results] == ["ragas-001", "claude-001"]

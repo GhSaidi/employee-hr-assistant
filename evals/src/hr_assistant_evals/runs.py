@@ -1,9 +1,9 @@
-"""Pilot runs, to measure real token usage and cost before full runs, and the full
-question generation (generate --all-sources).
+"""The commands that run against OpenAI (question generation and judged runs, small
+or full), and the viewer for their results.
 
 Run from the repository root (the app reads its paths from there):
     env -u VIRTUAL_ENV UV_PROJECT_ENVIRONMENT=venv \
-        uv run --locked --project evals python -m hr_assistant_evals.pilot check
+        uv run --locked --project evals python -m hr_assistant_evals.runs check
 (`env -u VIRTUAL_ENV` keeps an activated backend venv from confusing uv.)
 
 Commands:
@@ -716,7 +716,7 @@ def serve_ui(port: int) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m hr_assistant_evals.pilot")
+    parser = argparse.ArgumentParser(prog="python -m hr_assistant_evals.runs")
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser("check", help="one small call per model")
     check.add_argument(
@@ -775,7 +775,7 @@ def main(argv: list[str] | None = None) -> int:
     tracker = UsageTracker(PRICES, budget_usd=args.budget)
     with mlflow_server() as server:
         start_tracking(server.uri)  # before any client exists, so calls are traced
-        with mlflow.start_run(run_name="pilot-check"):
+        with mlflow.start_run(run_name="check"):
             mlflow.log_params(
                 {
                     "app_model": APP_MODEL,
