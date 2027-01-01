@@ -13,7 +13,7 @@ Commands:
               the cost per chunk and per question; with --all-sources, from every
               PDF in the index (the full set); writes evals/datasets/candidates/.
     judge     the app answers the questions of --dataset files, then the judge
-              scores them (--budget required); to measure the cost per question.
+              scores them (--budget required); --name names the run in MLflow.
     ui        runs the local MLflow server to browse results, until Ctrl+C.
 
 Each run starts its own local MLflow server (127.0.0.1 only) and stops it at the end.
@@ -641,7 +641,7 @@ def judge(args: argparse.Namespace, api_key: str) -> int:
     tracker = UsageTracker(PRICES, budget_usd=args.budget)
     with mlflow_server() as server:
         start_tracking(server.uri)  # before any client exists, so calls are traced
-        with mlflow.start_run(run_name="pilot-judge"):
+        with mlflow.start_run(run_name=args.name):
             mlflow.log_params(
                 {
                     "app_model": APP_MODEL,
@@ -743,6 +743,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     jud = commands.add_parser("judge", help="the app answers, the judge scores")
     jud.add_argument("--budget", type=budget_usd, required=True, help="USD")
+    jud.add_argument(
+        "--name",
+        required=True,
+        help='the run\'s name in MLflow, to tell runs apart, e.g. "baseline"',
+    )
     jud.add_argument(
         "--dataset",
         type=Path,

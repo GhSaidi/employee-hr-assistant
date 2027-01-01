@@ -2,10 +2,13 @@ import asyncio
 import dataclasses
 import math
 from collections.abc import Generator, Iterator
+from contextlib import nullcontext
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import Mock
 
 import chromadb
+import mlflow
 import mlflow.tracing as mlflow_tracing
 import pytest
 from employee_hr_assistant.rag import direct
@@ -563,9 +566,39 @@ def test_report_shows_the_groups_next_to_the_overall_scores() -> None:
 # --- the judge command -----------------------------------------------------------
 
 
-def test_judge_requires_a_dataset() -> None:
+@pytest.mark.parametrize("missing", ["--budget", "--name", "--dataset"])
+def test_judge_requires_budget_name_and_dataset(
+    missing: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    options = {"--budget": "1", "--name": "baseline", "--dataset": "v1.jsonl"}
+    del options[missing]
+
     with pytest.raises(SystemExit):
-        pilot.main(["judge", "--budget", "1"])
+        pilot.main(["judge", *(part for pair in options.items() for part in pair)])
+
+    assert f"required: {missing}" in capsys.readouterr().err
+
+
+def test_judge_names_the_mlflow_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Started(Exception):
+        """Ends the command where the MLflow run would start."""
+
+    def start_run(run_name: str) -> None:
+        raise Started(run_name)
+
+    monkeypatch.setenv(EVALS_API_KEY_VARIABLE, FAKE_KEY)
+    monkeypatch.setattr(pilot, "require_identity", lambda: None)
+    monkeypatch.setattr(pilot, "mlflow_server", lambda: nullcontext(Mock()))
+    monkeypatch.setattr(pilot, "start_tracking", Mock())
+    monkeypatch.setattr(direct, "get_indexed_collection", Mock())
+    monkeypatch.setattr(mlflow, "start_run", start_run)
+    dataset = tmp_path / "one.jsonl"
+    dataset.write_text(answerable().model_dump_json(), encoding="utf-8")
+
+    with pytest.raises(Started, match="^baseline$"):
+        pilot.main(["judge", "--budget=1", "--name=baseline", f"--dataset={dataset}"])
 
 
 def test_invalid_dataset_stops_the_run_before_anything_starts(
@@ -583,7 +616,7 @@ def test_invalid_dataset_stops_the_run_before_anything_starts(
     bad.write_text('{"id": "x"}\n', encoding="utf-8")
 
     with pytest.raises(ValueError, match="bad.jsonl, line 1"):
-        pilot.main(["judge", "--budget", "1", "--dataset", str(bad)])
+        pilot.main(["judge", "--budget=1", "--name=baseline", f"--dataset={bad}"])
 
 
 @pytest.fixture
