@@ -28,11 +28,19 @@ python -m uvicorn employee_hr_assistant.api.app:app --reload   # API at :8000/do
 
 The `test` and `quality` groups are not uv defaults. Pass them explicitly to `uv sync`/`uv run` (e.g. `--group test`), or run against a venv already synced with them. Pyright needs the `dev` extra (boto3 stubs) and the `test` group (pytest) to resolve imports. If dependencies change, run `uv lock` and commit `uv.lock`.
 
+Evals (own project in `evals/` with its own lock file and venv `evals/venv`; also from the repository root):
+
+```bash
+env -u VIRTUAL_ENV UV_PROJECT_ENVIRONMENT=venv uv run --locked --project evals pytest evals/tests   # offline, no key needed
+env -u VIRTUAL_ENV UV_PROJECT_ENVIRONMENT=venv uv run --locked --project evals python -m hr_assistant_evals.curate check   # dataset matches its decisions
+env -u VIRTUAL_ENV UV_PROJECT_ENVIRONMENT=venv uv run --locked --project evals python -m hr_assistant_evals.runs judge --name NAME --budget USD --dataset evals/datasets/curated/v1.jsonl   # paid
+```
+
 Frontend (from `frontend/`): `npm ci`, `npm run dev`, `npm run build`, `npm run lint`. There are no frontend tests.
 
 Docker: `docker compose up --build` (needs `backend/.env` and an existing `data/chroma_db/`). Index inside Docker with `docker compose run --rm backend hr-assistant index`.
 
-CI (`.github/workflows/ci.yaml`) runs on pushes to `main` and `feature/ci` (the branch for testing workflow changes before a PR), and on pull requests to `main`, on Ubuntu ARM64 runners: backend `ruff check`, `ruff format --check`, `pyright` and `pytest`; frontend `npm run lint` and `npm run build`; and `docker build --platform linux/arm64` for both images. It needs no secrets and doesn't deploy. Run the backend and frontend checks locally before pushing.
+CI (`.github/workflows/ci.yaml`) runs on pushes to `main` and `feature/ci` (the branch for testing workflow changes before a PR), and on pull requests to `main`, on Ubuntu ARM64 runners: backend and evals `ruff check`, `ruff format --check`, `pyright` and `pytest`, plus `curate check` for the evals; frontend `npm run lint` and `npm run build`; and `docker build --platform linux/arm64` for both images. It needs no secrets and doesn't deploy. Run the backend, evals and frontend checks locally before pushing.
 
 ## Security rules
 
@@ -64,6 +72,18 @@ CI (`.github/workflows/ci.yaml`) runs on pushes to `main` and `feature/ci` (the 
 **Client IP trust chain:** in ECS, the frontend proxy requires `CLIENT_IP_SOURCE=alb`, takes the **last** `X-Forwarded-For` entry (the one the ALB appended), and sends it as `X-Client-IP`. The backend trusts `X-Client-IP` only in ECS and normalizes IPv4-mapped IPv6. Locally, both sides use `127.0.0.1`. Keep the two sides consistent when changing either.
 
 **Error contract:** the backend maps failures to specific statuses: 422 validation, 400 unverifiable client IP (ECS only), 429 + `Retry-After` for quota, 503 busy/unavailable/limiter down (limiter down also sends `Retry-After: 5`), 502 OpenAI error. The proxy passes status, JSON body and `Retry-After` through and adds `Cache-Control: no-store`. The proxy also returns its own errors before or instead of calling the backend: 400 invalid JSON body or unusable `X-Forwarded-For`, 500 missing `BACKEND_URL` or invalid `CLIENT_IP_SOURCE`, 503 in ECS without `CLIENT_IP_SOURCE=alb`, 502 backend unreachable. Errors use the `{"detail": ...}` shape on both sides; `Chat.tsx` displays `detail` when it is a string and a generic message otherwise (FastAPI's 422 `detail` is a list).
+
+## Evals
+
+`evals/` measures the app offline with Ragas and MLflow. It imports the app's own functions and settings, and never the reverse: nothing in `backend/` may depend on it. Background: `docs/evals/` and `evals/datasets/CURATION.md`.
+
+- **Paid runs:** `runs.py` (`check`, `generate`, `judge`) sends billable requests with the evals' own key (`EVALS_OPENAI_API_KEY` in `evals/.env`). Estimate the cost first, and never start a paid run without approval.
+- **Metering:** build every OpenAI client in `clients.py` with the tracker's HTTP client (`usage.py`). Any other client bypasses the cost count and the budget stop. New models need a price in `settings.PRICES`.
+- **Money is `Decimal`, never `float`**; write prices as text (`Decimal("0.05")`).
+- **Keep what is paid for:** run free steps that can fail before the first paid request, and save results to `evals/results/` before logging to MLflow.
+- **Dataset:** never edit `evals/datasets/curated/v1.jsonl` or the raw question files by hand. Change `curation/v1-decisions.jsonl`, then run `curate build`.
+- **Comparability:** Ragas is pinned exactly, because its metric prompts change between releases. Changing Ragas, the judge model or its settings, or the dataset requires a new baseline. Change one thing per experiment.
+- **Ragas 0.4.3 workarounds** are explained where they are used (`clients.py`, `judging.py`, `generation.py`). Check them again when upgrading.
 
 ## Engineering principles
 

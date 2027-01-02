@@ -24,6 +24,7 @@ The current application answers questions from indexed PDFs. Access to individua
 - Public HTTPS demo deployed to AWS ECS/Fargate.
 - Per-visitor and global usage quotas backed by DynamoDB in production.
 - Request-length, concurrency, and OpenAI output limits.
+- Offline evaluation of search, answers, citations, and refusals on 100 reviewed questions.
 
 ## Architecture and AWS Deployment
 
@@ -269,6 +270,46 @@ docker compose up -d
 
 Local PDF ingestion is implemented through the CLI. User uploads and automatically triggered ingestion are planned for a later stage.
 
+## Evaluation
+
+The assistant is evaluated offline on [100 reviewed questions](evals/datasets/CURATION.md): 80 that the PDFs answer and 20 that it should refuse. The code is a separate Python project in `evals/`, built on Ragas and MLflow, and is not part of the application images.
+
+| Score | Result |
+|---|---|
+| Needed pages among the 4 retrieved passages (recall) | 0.95 |
+| Statements supported by the passages (faithfulness) | 0.92 |
+| Agreement with the reference answer (answer correctness) | 0.73 |
+| Citations placed next to the text they support | 0.86 |
+| Unanswerable questions refused | 17 of 20 |
+| Answerable questions refused by mistake | 1 of 80 |
+
+These scores come from one run on 2027-01-01. The main weaknesses are questions that need several pages, and questions that dictate an answer. The documentation explains the details:
+
+- [Metrics](docs/evals/metrics.md): what is measured and why
+- [Results](docs/evals/results.md): the baseline, the effect of a prompt change, weak points, and next steps
+- [Problems and solutions](docs/evals/problems-and-solutions.md): difficulties with the tools, costs, and data
+
+### Run the Evaluation
+
+The evaluation needs the index in `data/chroma_db/` and its own OpenAI API key with access to Chat Completions. Copy `evals/.env.example` to `evals/.env` and add the key. Run the commands from the repository root:
+
+```bash
+# One small request per model, to check the setup (well under $0.05)
+env -u VIRTUAL_ENV UV_PROJECT_ENVIRONMENT=venv uv run --locked --project evals \
+    python -m hr_assistant_evals.runs check
+
+# Full run: about $4.30, or about $2.30 when the search results haven't changed
+env -u VIRTUAL_ENV UV_PROJECT_ENVIRONMENT=venv uv run --locked --project evals \
+    python -m hr_assistant_evals.runs judge --name my-run --budget 6 \
+    --dataset evals/datasets/curated/v1.jsonl
+
+# Browse the results in MLflow
+env -u VIRTUAL_ENV UV_PROJECT_ENVIRONMENT=venv uv run --locked --project evals \
+    python -m hr_assistant_evals.runs ui
+```
+
+A run stops when its `--budget` (in USD) is used up. It can't be continued afterwards, so the budget should be well above the expected cost.
+
 ## Automated Checks and CI
 
 ### Run Checks Locally
@@ -296,6 +337,19 @@ The lint and formatting commands check files without modifying them.
 
 The backend suite covers in-memory quotas, mocked DynamoDB transactions and failures, and FastAPI request handling. API tests exercise validation, responses, error handling, concurrency slots, and client-IP handling with external dependencies mocked.
 
+Run the same checks for the evaluation code. They make no OpenAI requests and need no API key:
+
+```bash
+UV_PROJECT_ENVIRONMENT=venv uv sync --locked --project evals --group test --group quality
+evals/venv/bin/ruff check evals
+evals/venv/bin/ruff format --check evals
+evals/venv/bin/pyright --project evals --pythonpath evals/venv/bin/python
+evals/venv/bin/python -m hr_assistant_evals.curate check
+evals/venv/bin/python -m pytest evals/tests -v
+```
+
+`curate check` fails if the evaluation dataset differs from its recorded review decisions.
+
 Install the locked frontend dependencies and run linting and a production build:
 
 ```bash
@@ -310,14 +364,15 @@ Frontend behavioral tests are not yet implemented.
 
 The workflow in [`.github/workflows/ci.yaml`](.github/workflows/ci.yaml) runs on pushes to `main` and `feature/ci`, and on pull requests targeting `main`.
 
-It runs four jobs on Ubuntu ARM64 runners:
+It runs five jobs on Ubuntu ARM64 runners:
 
 - Backend linting, formatting verification, strict type checking, and tests.
+- Evaluation linting, formatting verification, strict type checking, dataset check, and tests. The paid evaluation itself does not run in CI.
 - Frontend linting and a production build.
 - Backend production Docker image build for `linux/arm64`.
 - Frontend production Docker image build for `linux/arm64`.
 
-Python and frontend dependencies are installed from `uv.lock` and `frontend/package-lock.json`, respectively. Docker base-image tags can still receive updates between builds.
+Dependencies are installed from `uv.lock`, `evals/uv.lock` and `frontend/package-lock.json`. Docker base-image tags can still receive updates between builds.
 
 The workflow requires no application secrets. Docker checks verify image builds; they do not start the containers, publish images, or deploy the application.
 
@@ -422,6 +477,15 @@ employee-hr-assistant/
 ├── data/
 │   ├── documents/
 │   └── chroma_db/
+├── docs/
+│   └── evals/                 # Metrics, results, problems and solutions
+├── evals/
+│   ├── datasets/              # Questions, review decisions, CURATION.md
+│   ├── src/
+│   │   └── hr_assistant_evals/
+│   ├── tests/
+│   ├── pyproject.toml
+│   └── uv.lock
 ├── frontend/
 │   ├── src/
 │   │   ├── app/               # Pages and /api/chat proxy
