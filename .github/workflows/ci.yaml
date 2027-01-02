@@ -57,6 +57,49 @@ jobs:
       - name: Run backend tests
         run: backend/venv/bin/python -m pytest backend/tests -v
 
+  evals:
+    name: Evaluation checks
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+
+    env:
+      UV_PROJECT_ENVIRONMENT: venv # relative to the evals project
+      UV_PYTHON: "3.12.16"
+      UV_PYTHON_PREFERENCE: only-managed
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.7"
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install 3.12.16
+
+      - name: Install locked dependencies
+        run: uv sync --locked --project evals --group test --group quality
+
+      - name: Check lint rules
+        run: evals/venv/bin/ruff check evals
+
+      - name: Check formatting
+        run: evals/venv/bin/ruff format --check evals
+
+      - name: Check types
+        run: evals/venv/bin/pyright --project evals --pythonpath evals/venv/bin/python
+
+      - name: Check that the dataset matches its recorded decisions
+        run: evals/venv/bin/python -m hr_assistant_evals.curate check
+
+      - name: Run evaluation tests
+        run: evals/venv/bin/python -m pytest evals/tests -v
+
   frontend:
     name: Frontend checks
     runs-on: ubuntu-24.04-arm

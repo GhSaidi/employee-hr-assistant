@@ -117,6 +117,68 @@ def test_chat_returns_answer_and_sources(
     )
 
 
+def mock_chat_dependencies(
+    monkeypatch: pytest.MonkeyPatch,
+    answer: str,
+    metadata: list[dict[str, str | int]],
+) -> None:
+    from employee_hr_assistant.api import app as api_module
+
+    monkeypatch.setattr(
+        api_module.direct, "get_indexed_collection", Mock(return_value=object())
+    )
+    monkeypatch.setattr(api_module.direct, "get_openai_client", Mock())
+    monkeypatch.setattr(
+        api_module.direct, "answer_question", Mock(return_value=(answer, metadata))
+    )
+
+
+def test_chat_returns_only_cited_sources_numbered_by_first_appearance(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_chat_dependencies(
+        monkeypatch,
+        "You get 20 days [2]. Holidays are paid [4]. Unsupported [7].",
+        [
+            {"source": "handbook.pdf", "page": 12},
+            {"source": "leave.pdf", "page": 3},
+            {"source": "handbook.pdf", "page": 30},
+            {"source": "holidays.pdf", "page": 1},
+        ],
+    )
+
+    response = client.post("/chat", json={"question": "How many days?"})
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "answer": "You get 20 days [1]. Holidays are paid [2]. Unsupported.",
+        "sources": [
+            {"number": 1, "source": "leave.pdf", "page": 3},
+            {"number": 2, "source": "holidays.pdf", "page": 1},
+        ],
+    }
+
+
+def test_chat_answer_without_citations_returns_no_sources(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_chat_dependencies(
+        monkeypatch,
+        "Hello! How can I help you today?",
+        [{"source": "handbook.pdf", "page": 12}],
+    )
+
+    response = client.post("/chat", json={"question": "hi"})
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "answer": "Hello! How can I help you today?",
+        "sources": [],
+    }
+
+
 def test_chat_returns_429_when_quota_is_exhausted(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,

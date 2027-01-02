@@ -12,6 +12,21 @@ chroma_db/
 chroma-index-*.tar.gz
 notes/
 
+# Local MLflow store of the offline evals
+evals/mlflow.db
+evals/mlartifacts/
+evals/mlflow-server.log
+# Each judged run's full results (also logged to MLflow; kept if logging fails)
+evals/results/
+# Review batches of the curation (regenerable: python -m hr_assistant_evals.review)
+evals/review/
+# MLflow's default store, created when the location isn't set explicitly
+mlruns/
+# Ragas' cache of paid model responses (one folder per model and settings fingerprint)
+evals/.ragas_cache/
+# tiktoken's encoding files, downloaded on first use and checked against pinned hashes
+evals/.tiktoken_cache/
+
 # Build artifacts
 dist/
 build/

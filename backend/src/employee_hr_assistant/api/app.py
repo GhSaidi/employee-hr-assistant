@@ -13,6 +13,7 @@ from openai import OpenAIError
 from pydantic import BaseModel, StringConstraints
 
 from ..rag import direct
+from ..rag.citations import renumber_citations
 from .index_storage import download_index
 from .rate_limits import (
     DisabledUsageLimiter,
@@ -190,6 +191,7 @@ def chat(request: ChatRequest, http_request: Request) -> ChatResponse:
             detail="The AI service could not complete the request.",
         ) from exc
 
+    display_answer, cited_metadata = renumber_citations(answer, metadata)
     sources = [
         Source.model_validate(
             {
@@ -198,7 +200,7 @@ def chat(request: ChatRequest, http_request: Request) -> ChatResponse:
                 "page": item["page"],
             }
         )
-        for number, item in enumerate(metadata, start=1)
+        for number, item in enumerate(cited_metadata, start=1)
     ]
 
-    return ChatResponse(answer=answer, sources=sources)
+    return ChatResponse(answer=display_answer, sources=sources)

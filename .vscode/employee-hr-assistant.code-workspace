@@ -1,0 +1,10 @@
+{
+  "folders": [
+    { "name": "app", "path": ".." },
+    { "name": "evals", "path": "../evals" }
+  ],
+  "settings": {
+    // evals/ is its own folder above (own interpreter); don't list it twice.
+    "files.exclude": { "evals": true }
+  }
+}
