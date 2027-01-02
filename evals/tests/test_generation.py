@@ -60,6 +60,7 @@ def test_generate_loads_the_tokenizer_before_anything_is_paid(
     def must_not_run(*args: object, **kwargs: object) -> None:
         pytest.fail("nothing may start before the tokenizer is ready")
 
+    monkeypatch.setattr(runs, "require_identity", lambda: None)  # no git user needed
     monkeypatch.setattr(runs, "prepare_tokenizer", download_fails)
     monkeypatch.setattr(runs, "read_index_chunks", must_not_run)
     monkeypatch.setattr(runs, "mlflow_server", must_not_run)
@@ -128,6 +129,7 @@ def test_all_sources_selects_every_pdf_in_the_index(
     def stop() -> None:
         raise Stop  # the free steps are done; nothing paid starts
 
+    monkeypatch.setattr(runs, "require_identity", lambda: None)  # no git user needed
     monkeypatch.setattr(runs, "prepare_tokenizer", lambda: None)
     monkeypatch.setattr(runs, "read_index_chunks", lambda: index)
     monkeypatch.setattr(runs, "select_chunks", select)
